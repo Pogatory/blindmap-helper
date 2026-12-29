@@ -74,6 +74,7 @@ export async function launchExtension({ viewport = { width: 1440, height: 1000 }
     const user = body.messages?.[1]?.content ?? '';
     let kind = 'unknown';
     if (system.includes('session designer')) kind = 'keywords';
+    else if (system.includes('short glossary definition')) kind = 'definition';
     else if (system.includes('writing a short retrieval test')) kind = 'test';
     else if (system.includes('rigorous but fair examiner')) kind = 'grading';
 
@@ -102,6 +103,10 @@ export async function launchExtension({ viewport = { width: 1440, height: 1000 }
         short: shortMatch ? Number(shortMatch[1]) : 5,
         long: longMatch ? Number(longMatch[1]) : 2,
       });
+    } else if (kind === 'definition') {
+      const keywordMatch = user.match(/KEYWORD: """([\s\S]*?)"""/);
+      const keyword = keywordMatch ? keywordMatch[1] : 'this keyword';
+      content = JSON.stringify({ definition: `Mock definition for ${keyword}: it explains the idea in one or two clear sentences.` });
     } else if (kind === 'grading') {
       const short = countMatches(user, /^- ID: s\d+/gm);
       const long = countMatches(user, /^- ID: l\d+/gm);

@@ -131,7 +131,7 @@ function homeMarkup(m) {
   </main>
   <footer class="popup-footer">
     <button type="button" class="popup-link" data-action="open-workspace">${icon('external', { size: 12 })} ${escapeHtml(m.popup.footerOpen)}</button>
-    <span class="popup-footer-version">v1.1</span>
+    <span class="popup-footer-version">v1.2</span>
   </footer>`;
 }
 

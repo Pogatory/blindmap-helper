@@ -1,5 +1,5 @@
 import { ALARM_NAMES, APP_NAME, ERROR_KINDS, STAGES, STORAGE_KEYS } from './constants.js';
-import { generateKeywords, generateTest, gradeTest, describeAIError, gradeKeyFor } from './ai.js';
+import { generateKeywords, generateTest, gradeTest, generateKeywordDefinition, describeAIError, gradeKeyFor } from './ai.js';
 import { validateApiKey } from './openrouter.js';
 import { sanitizeSettings, validateSettingsInput } from './settings.js';
 import { loadValue, saveValue, removeValue } from './storage.js';
@@ -29,12 +29,19 @@ import {
 } from './timer.js';
 import {
   INBOX_ID,
+  addBranch,
+  addBranchQuestion,
   addKeyword,
   addQuestion,
+  addSavedSession,
+  canNestChunk,
   countAnsweredTestQuestions,
   createChunk,
   createSession,
+  demoteChunkToKeyword,
   dissolveChunk,
+  getChildColumns,
+  getChunkDepth,
   getColumn,
   getKeywordLocation,
   getStats,
@@ -42,15 +49,29 @@ import {
   getTestQuestions,
   markGrading,
   markTestGenerating,
+  moveChunk,
   moveKeyword,
+  moveKeywordToBranch,
   normalizeChunkTitle,
+  promoteBranchToKeyword,
+  promoteKeywordToChunk,
+  removeBranch,
+  removeBranchQuestion,
+  removeKeyword,
   removeQuestion,
+  removeSavedSession,
   renameChunk,
+  renameKeyword,
   restoreSession,
+  setKeywordDefinition,
   setSessionError,
   clearSessionError,
   startTest,
+  toggleBranch,
+  toggleBranchQuestion,
   toggleQuestion,
+  updateBranch,
+  updateBranchQuestion,
   updateQuestion,
 } from './state.js';
 
@@ -67,6 +88,7 @@ const confirmCancel = document.getElementById('confirm-cancel');
 const confirmOk = document.getElementById('confirm-ok');
 const moveDialog = document.getElementById('move-dialog');
 const toastRegion = document.getElementById('toast-region');
+const definitionPopover = document.getElementById('definition-popover');
 
 const byId = (id) => document.getElementById(id);
 
@@ -77,6 +99,7 @@ const byId = (id) => document.getElementById(id);
 const state = {
   settings: sanitizeSettings(null),
   session: null,
+  savedSessions: [],
   draftSubject: '',
   setupError: null,
   starting: false,
@@ -85,12 +108,19 @@ const state = {
   gradingToken: 0,
   timerBusy: false,
   pendingStart: false,
-  draggingId: null,
+  drag: null,
   suppressClickUntil: 0,
   confirmResolver: null,
   loaderTimer: null,
   testingConnection: false,
   openQuestionFor: null,
+  openBranchFor: null,
+  legendHidden: false,
+  defining: { keywordId: null, pinned: false },
+  definitionHoverTimer: null,
+  definitionHideTimer: null,
+  definitionRequests: new Map(),
+  definitionErrors: new Map(),
   lastStartRequestId: null,
   usage: { status: 'empty', data: null, key: '', error: '', updatedAt: null, refreshing: false },
   usageToken: 0,
@@ -386,6 +416,7 @@ function renderSetup() {
           </form>
           ${errorBox}
           ${apiBanner}
+          ${renderSavedSessionsMarkup(m)}
         </div>
 
         <div class="hero-visual" aria-hidden="true">
@@ -438,6 +469,34 @@ function renderSetup() {
 
   document.title = m.setup.docTitle;
   updateStartButtonState();
+}
+
+function renderSavedSessionsMarkup(m) {
+  if (!state.savedSessions.length) return '';
+  const cards = state.savedSessions
+    .map((raw) => {
+      const restored = restoreSession(raw, Date.now());
+      if (!restored) return '';
+      const stats = getStats(restored);
+      const stageLabel = m.saved.stages[restored.stage] ?? restored.stage;
+      const when = formatDate(raw.savedAt ?? restored.createdAt, lang());
+      return `<article class="saved-session-card" data-saved-session="${escapeHtml(restored.id)}">
+        <div class="saved-session-copy">
+          <strong>${escapeHtml(restored.subject)}</strong>
+          <span>${escapeHtml(stageLabel)} · ${escapeHtml(when)} · ${escapeHtml(countQuestions(m, stats.questionCount))}</span>
+        </div>
+        <div class="saved-session-actions">
+          <button type="button" class="btn btn-primary btn-sm" data-action="load-saved" data-session-id="${escapeHtml(restored.id)}">${escapeHtml(m.saved.resume)}</button>
+          <button type="button" class="icon-btn small" data-action="delete-saved" data-session-id="${escapeHtml(restored.id)}" aria-label="${escapeHtml(m.saved.delete)}" title="${escapeHtml(m.saved.delete)}">${icon('trash', { size: 14 })}</button>
+        </div>
+      </article>`;
+    })
+    .join('');
+  if (!cards) return '';
+  return `<section class="saved-sessions" aria-label="${escapeHtml(m.saved.title)}">
+    <h2 class="saved-sessions-title">${escapeHtml(m.saved.title)} <span>${escapeHtml(fmt(m.saved.count, { count: state.savedSessions.length, max: 3 }))}</span></h2>
+    <div class="saved-session-list">${cards}</div>
+  </section>`;
 }
 
 function updateStartButtonState() {
@@ -501,6 +560,9 @@ async function startSession(subjectInput) {
     state.session = createSession({ subject, settings: state.settings, keywords, now: Date.now() });
     state.setupError = null;
     state.openQuestionFor = null;
+    state.openBranchFor = null;
+    state.legendHidden = false;
+    state.definitionErrors.clear();
     await persistSessionNow();
     persistDraftSoon.cancel();
     await removeValue(STORAGE_KEYS.draftSubject);
@@ -675,9 +737,11 @@ async function togglePause() {
 
 function renderStudy() {
   stopLoaderRotation();
+  hideDefinitionPopover();
   const m = messages();
   const session = state.session;
   const stats = getStats(session);
+  const legendClass = legendShouldHide(stats) ? 'is-hidden' : '';
   app.innerHTML = `<div class="workspace study-view">
     ${timerBarMarkup('study')}
     <main class="study-main container-wide">
@@ -692,11 +756,12 @@ function renderStudy() {
             <span class="stat-pill" data-stat-pill="answered">${escapeHtml(countAnswered(m, stats.answeredCount))}</span>
             <span class="stat-pill" data-stat-pill="chunks">${escapeHtml(countChunks(m, stats.chunkCount))}</span>
           </div>
+          <button type="button" class="btn btn-ghost btn-sm" data-action="save-for-later">${escapeHtml(m.saved.saveForLater)}</button>
           <button type="button" class="btn btn-quiet btn-sm" data-action="new-session">${escapeHtml(m.common.startOver)}</button>
         </div>
       </header>
 
-      <div class="tls-legend" aria-label="${escapeHtml(m.study.eyebrow)}">
+      <div class="tls-legend ${legendClass}" aria-label="${escapeHtml(m.study.eyebrow)}">
         <span class="legend-item"><i class="legend-dot red"></i><span><strong>${escapeHtml(m.study.legendRedLabel)}</strong> ${escapeHtml(m.study.legendRed)}</span></span>
         <span class="legend-item"><i class="legend-dot green"></i><span><strong>${escapeHtml(m.study.legendGreenLabel)}</strong> ${escapeHtml(m.study.legendGreen)}</span></span>
         <span class="legend-item"><i class="legend-grip">${icon('grip', { size: 14 })}</i><span><strong>${escapeHtml(m.study.legendMoveLabel)}</strong> ${escapeHtml(m.study.legendMove)}</span></span>
@@ -750,37 +815,87 @@ function renderCoachRail(stats, m) {
   </aside>`;
 }
 
-function renderBoardMarkup() {
+function getOwnerLabel(ownerId) {
   const session = state.session;
-  return `${session.columns.map((column) => renderColumnMarkup(column)).join('')}${renderNewChunkMarkup()}`;
+  if (!session) return '';
+  return session.keywords?.[ownerId]?.text ?? getColumn(session, ownerId)?.title ?? '';
 }
 
-function renderColumnMarkup(column) {
+function hasAnyBranches(session) {
+  return Object.values(session?.keywords ?? {}).some((keyword) => (keyword.branches?.length ?? 0) > 0);
+}
+
+function legendShouldHide(stats = null) {
+  if (state.legendHidden) return true;
+  const session = state.session;
+  if (!session) return false;
+  const info = stats ?? getStats(session);
+  return info.questionCount > 0 || info.chunkCount > 0 || hasAnyBranches(session);
+}
+
+function dismissLegend() {
+  if (state.legendHidden) return;
+  state.legendHidden = true;
+  const legend = app.querySelector('.tls-legend');
+  if (legend) legend.classList.add('is-hidden');
+}
+
+function renderBoardMarkup() {
+  const session = state.session;
+  const inbox = session.columns.find((column) => column.id === INBOX_ID);
+  const rootChunks = getChildColumns(session, null);
+  return `${inbox ? renderColumnMarkup(inbox, 0) : ''}${rootChunks.map((column) => renderColumnMarkup(column, 0)).join('')}${renderNewChunkMarkup()}`;
+}
+
+function renderColumnMarkup(column, depth = 0) {
   const m = messages();
   const session = state.session;
   const isInbox = column.id === INBOX_ID;
   const keywordIds = column.keywordIds.filter((id) => session.keywords[id]);
+  const childColumns = isInbox ? [] : getChildColumns(session, column.id);
   const cards = keywordIds.map((id) => renderKeywordCardMarkup(session.keywords[id])).join('');
+  const children = childColumns.map((child) => renderColumnMarkup(child, depth + 1)).join('');
+  const chunkQuestions = Array.isArray(column.questions) ? column.questions : [];
+  const chunkQuestionMarkup =
+    !isInbox && chunkQuestions.length > 0
+      ? `<div class="chunk-notes" data-chunk-notes="${escapeHtml(column.id)}">${chunkQuestions.map((question) => renderQuestionMarkup(question, column.id, m)).join('')}</div>`
+      : '';
+  const greenCount = chunkQuestions.filter((question) => question.status === 'green').length;
+  const chunkProgress =
+    !isInbox && chunkQuestions.length > 0
+      ? `<span class="card-progress chunk-progress" data-chunk-progress="${escapeHtml(column.id)}" aria-label="${escapeHtml(fmt(m.study.cardProgressAria, { green: greenCount, total: chunkQuestions.length }))}">${greenCount}/${chunkQuestions.length}</span>`
+      : '';
   const emptyMessage = isInbox ? m.study.emptyInbox : m.study.emptyChunk;
   const titleMarkup = isInbox
     ? `<h2 class="column-heading">${escapeHtml(m.study.columnKeywords)}</h2>`
     : `<input class="chunk-title-input" data-role="chunk-title" data-chunk-id="${escapeHtml(column.id)}" value="${escapeHtml(column.title)}" aria-label="${escapeHtml(m.study.chunkNameAria)}" maxlength="60" spellcheck="false" autocomplete="off" title="${escapeHtml(m.study.chunkNameTitle)}" />`;
   const columnAria = isInbox ? m.study.columnKeywordsAria : fmt(m.study.columnChunkAria, { title: column.title });
+  const showEmpty = keywordIds.length === 0 && !children;
 
-  return `<section class="column ${isInbox ? 'column-inbox' : 'column-chunk'}" data-column-id="${escapeHtml(column.id)}" aria-label="${escapeHtml(columnAria)}">
+  return `<section class="column ${isInbox ? 'column-inbox' : 'column-chunk'} ${depth > 0 ? 'is-nested' : ''}" data-column-id="${escapeHtml(column.id)}" data-depth="${depth}" data-parent-id="${escapeHtml(column.parentId ?? '')}" aria-label="${escapeHtml(columnAria)}">
     <header class="column-head">
+      ${
+        isInbox
+          ? ''
+          : `<button type="button" class="drag-handle chunk-drag-handle" draggable="true" data-role="chunk-drag-handle" data-chunk-id="${escapeHtml(column.id)}" data-action="open-move-chunk" aria-label="${escapeHtml(fmt(m.study.moveChunkAria, { chunk: column.title }))}" title="${escapeHtml(m.study.moveChunkTitle)}">${icon('grip', { size: 14 })}</button>`
+      }
       <div class="column-title-wrap">
         ${titleMarkup}
         <span class="column-count" data-column-count="${escapeHtml(column.id)}" title="${escapeHtml(countKeywords(m, keywordIds.length))}">${keywordIds.length}</span>
+        ${chunkProgress}
       </div>
       ${
         isInbox
           ? ''
-          : `<button type="button" class="icon-btn small column-dissolve" data-action="dissolve-chunk" data-chunk-id="${escapeHtml(column.id)}" aria-label="${escapeHtml(fmt(m.study.dissolveChunkAria, { title: column.title }))}" title="${escapeHtml(m.study.dissolveChunkTitle)}">${icon('close', { size: 14 })}</button>`
+          : `<button type="button" class="icon-btn small column-demote" data-action="demote-chunk" data-chunk-id="${escapeHtml(column.id)}" aria-label="${escapeHtml(fmt(m.study.demoteChunkAria, { title: column.title }))}" title="${escapeHtml(m.study.demoteChunkTitle)}">${icon('arrowDown', { size: 14 })}</button>
+             <button type="button" class="icon-btn small column-dissolve" data-action="dissolve-chunk" data-chunk-id="${escapeHtml(column.id)}" aria-label="${escapeHtml(fmt(m.study.dissolveChunkAria, { title: column.title }))}" title="${escapeHtml(m.study.dissolveChunkTitle)}">${icon('close', { size: 14 })}</button>`
       }
     </header>
+    ${chunkQuestionMarkup}
     <div class="column-cards" data-column-cards="${escapeHtml(column.id)}">
-      ${cards || `<div class="column-empty" data-column-empty>${escapeHtml(emptyMessage)}</div>`}
+      ${cards}
+      ${showEmpty ? `<div class="column-empty" data-column-empty>${escapeHtml(emptyMessage)}</div>` : ''}
+      ${children ? `<div class="column-children" data-column-children="${escapeHtml(column.id)}">${children}</div>` : ''}
     </div>
     ${
       isInbox
@@ -792,8 +907,52 @@ function renderColumnMarkup(column) {
   </section>`;
 }
 
+function renderBranchItemMarkup(keyword, branch, m) {
+  const label = fmt(m.study.branchItemAria, { keyword: keyword.text });
+  const isGreen = branch.status === 'green';
+  const statusLabel = isGreen ? m.study.markRedBranch : m.study.markGreenBranch;
+  const questions = Array.isArray(branch.questions) ? branch.questions : [];
+  const questionsMarkup = questions.map((question) => renderQuestionMarkup(question, keyword.id, m, branch.id)).join('');
+  const takeOutLabel = fmt(m.study.takeOutBranch, { branch: branch.text });
+  return `<div class="branch-item ${isGreen ? 'is-green' : 'is-red'}" data-branch-id="${escapeHtml(branch.id)}" data-keyword-id="${escapeHtml(keyword.id)}">
+    <div class="branch-row">
+      <button type="button" class="q-status branch-status" data-action="toggle-branch" data-keyword-id="${escapeHtml(keyword.id)}" data-branch-id="${escapeHtml(branch.id)}" aria-pressed="${isGreen}" aria-label="${escapeHtml(statusLabel)}" title="${escapeHtml(statusLabel)}">${isGreen ? icon('check', { size: 11 }) : ''}</button>
+      <span class="branch-dot" aria-hidden="true"></span>
+      <input class="branch-text" data-role="branch-text" data-keyword-id="${escapeHtml(keyword.id)}" data-branch-id="${escapeHtml(branch.id)}" type="text" value="${escapeHtml(branch.text)}" maxlength="120" autocomplete="off" spellcheck="false" aria-label="${escapeHtml(label)}" />
+      <button type="button" class="branch-takeout" data-action="take-out-branch" data-keyword-id="${escapeHtml(keyword.id)}" data-branch-id="${escapeHtml(branch.id)}" aria-label="${escapeHtml(takeOutLabel)}" title="${escapeHtml(takeOutLabel)}">${icon('arrowUpRight', { size: 11 })}</button>
+      <button type="button" class="branch-delete" data-action="delete-branch" data-keyword-id="${escapeHtml(keyword.id)}" data-branch-id="${escapeHtml(branch.id)}" aria-label="${escapeHtml(m.study.deleteBranch)}" title="${escapeHtml(m.study.deleteBranch)}">${icon('close', { size: 11 })}</button>
+    </div>
+    <div class="branch-questions" data-branch-question-list>${questionsMarkup}</div>
+    <form class="add-branch-question-form" data-form="add-branch-question" data-keyword-id="${escapeHtml(keyword.id)}" data-branch-id="${escapeHtml(branch.id)}" novalidate>
+      <span class="branch-plus" aria-hidden="true">+</span>
+      <textarea class="new-question-input" data-role="new-branch-question-input" rows="1" placeholder="${escapeHtml(m.study.addQuestionPlaceholder)}" aria-label="${escapeHtml(fmt(m.study.addBranchQuestionAria, { branch: branch.text }))}" maxlength="600" enterkeyhint="enter"></textarea>
+      <button type="submit" class="sr-only">${escapeHtml(m.study.addQuestionSr)}</button>
+    </form>
+  </div>`;
+}
+
+function renderBranchKeywordPicker(keyword, m) {
+  const session = state.session;
+  if (!session) return '';
+  const candidates = Object.values(session.keywords).filter(
+    (item) => item.id !== keyword.id && (item.branches?.length ?? 0) === 0,
+  );
+  if (!candidates.length) return '';
+  const options = candidates
+    .map((item) => `<option value="${escapeHtml(item.id)}">${escapeHtml(item.text)}</option>`)
+    .join('');
+  return `<form class="add-branch-form existing-branch-form" data-form="keyword-to-branch" data-keyword-id="${escapeHtml(keyword.id)}">
+    <select class="new-branch-input" data-role="keyword-to-branch-select" aria-label="${escapeHtml(fmt(m.study.existingKeywordBranchAria, { keyword: keyword.text }))}">
+      <option value="">${escapeHtml(m.study.existingKeywordBranch)}</option>
+      ${options}
+    </select>
+    <button type="submit" class="icon-btn small" aria-label="${escapeHtml(m.study.putInBranch)}" title="${escapeHtml(m.study.putInBranch)}">${icon('arrowRight', { size: 12 })}</button>
+  </form>`;
+}
+
 function renderKeywordCardMarkup(keyword) {
   const m = messages();
+  const branches = Array.isArray(keyword.branches) ? keyword.branches : [];
   const total = keyword.questions.length;
   const green = keyword.questions.filter((question) => question.status === 'green').length;
   const allGreen = total > 0 && green === total;
@@ -801,13 +960,20 @@ function renderKeywordCardMarkup(keyword) {
   const progressAria = total > 0 ? fmt(m.study.cardProgressAria, { green, total }) : m.study.noQuestionsAria;
   const questionsMarkup = keyword.questions.map((question) => renderQuestionMarkup(question, keyword.id, m)).join('');
   const isFormOpen = state.openQuestionFor === keyword.id;
+  const isBranchOpen = state.openBranchFor === keyword.id;
   const plusLabel = fmt(m.study.addQuestionButtonAria, { keyword: keyword.text });
+  const branchLabel = fmt(m.study.branchToggleAria, { keyword: keyword.text });
+  const branchItems = branches.map((branch) => renderBranchItemMarkup(keyword, branch, m)).join('');
+  const branchCount = branches.length ? `<span class="branch-count" data-role="branch-count">${branches.length}</span>` : '';
 
-  return `<article class="keyword-card ${isFormOpen ? 'is-question-form-open' : ''}" data-card-id="${escapeHtml(keyword.id)}" data-keyword-id="${escapeHtml(keyword.id)}">
+  return `<article class="keyword-card ${isFormOpen ? 'is-question-form-open' : ''} ${branches.length ? 'has-branches' : ''} ${isBranchOpen ? 'is-branch-open' : ''}" data-card-id="${escapeHtml(keyword.id)}" data-keyword-id="${escapeHtml(keyword.id)}">
     <div class="card-top">
       <button type="button" class="drag-handle" draggable="true" data-role="drag-handle" data-keyword-id="${escapeHtml(keyword.id)}" data-action="open-move" aria-label="${escapeHtml(fmt(m.study.moveKeywordAria, { keyword: keyword.text }))}" title="${escapeHtml(m.study.moveKeywordTitle)}">${icon('grip', { size: 16 })}</button>
       <h3 class="keyword-text ${keyword.custom ? 'is-custom' : ''}">${escapeHtml(keyword.text)}</h3>
       <span class="card-progress ${allGreen ? 'all-green' : ''}" data-role="card-progress" aria-label="${escapeHtml(progressAria)}">${progressText}</span>
+      <button type="button" class="card-mini-btn keyword-edit" data-action="edit-keyword" data-keyword-id="${escapeHtml(keyword.id)}" aria-label="${escapeHtml(fmt(m.study.editKeywordAria, { keyword: keyword.text }))}" title="${escapeHtml(m.study.editKeyword)}">${icon('pencil', { size: 12 })}</button>
+      <button type="button" class="card-mini-btn keyword-delete" data-action="delete-keyword" data-keyword-id="${escapeHtml(keyword.id)}" aria-label="${escapeHtml(fmt(m.study.deleteKeywordAria, { keyword: keyword.text }))}" title="${escapeHtml(m.study.deleteKeyword)}">${icon('trash', { size: 12 })}</button>
+      <button type="button" class="branch-toggle" data-action="toggle-branch-panel" data-keyword-id="${escapeHtml(keyword.id)}" aria-label="${escapeHtml(branchLabel)}" aria-expanded="${isBranchOpen}" title="${escapeHtml(m.study.branchToggleTitle)}">${icon('branch', { size: 13 })}${branchCount}</button>
       <button type="button" class="add-q-toggle" data-action="open-question-form" data-keyword-id="${escapeHtml(keyword.id)}" aria-label="${escapeHtml(plusLabel)}" aria-expanded="${isFormOpen}" title="${escapeHtml(plusLabel)}">${icon('plus', { size: 13 })}</button>
     </div>
     <div class="question-list" data-question-list>${questionsMarkup}</div>
@@ -816,17 +982,34 @@ function renderKeywordCardMarkup(keyword) {
       <textarea class="new-question-input" data-role="new-question-input" rows="1" placeholder="${escapeHtml(m.study.addQuestionPlaceholder)}" aria-label="${escapeHtml(fmt(m.study.addQuestionAria, { keyword: keyword.text }))}" maxlength="600" enterkeyhint="enter" title="${escapeHtml(m.study.addQuestionTitle)}"></textarea>
       <button type="submit" class="sr-only">${escapeHtml(m.study.addQuestionSr)}</button>
     </form>
+    <div class="branch-panel" data-branch-panel>
+      <div class="branch-list" data-branch-list>${branchItems}</div>
+      <form class="add-branch-form" data-form="add-branch" data-keyword-id="${escapeHtml(keyword.id)}" novalidate>
+        <span class="branch-plus" aria-hidden="true">â†³</span>
+        <input class="new-branch-input" data-role="new-branch-input" type="text" placeholder="${escapeHtml(m.study.addBranchPlaceholder)}" aria-label="${escapeHtml(fmt(m.study.addBranchAria, { keyword: keyword.text }))}" maxlength="120" autocomplete="off" spellcheck="false" />
+        <button type="submit" class="sr-only">${escapeHtml(m.study.addBranchPlaceholder)}</button>
+      </form>
+      ${renderBranchKeywordPicker(keyword, m)}
+      <p class="branch-hint">${escapeHtml(fmt(m.study.branchHint, { keyword: keyword.text }))}</p>
+    </div>
   </article>`;
 }
 
-function renderQuestionMarkup(question, keywordId, m) {
+function renderQuestionMarkup(question, keywordId, m, branchId = null) {
   const isGreen = question.status === 'green';
   const statusLabel = isGreen ? m.study.markRed : m.study.markGreen;
-  return `<div class="question ${isGreen ? 'is-green' : 'is-red'}" data-question-id="${escapeHtml(question.id)}" data-keyword-id="${escapeHtml(keywordId)}">
-    <button type="button" class="q-status" data-action="toggle-question" data-keyword-id="${escapeHtml(keywordId)}" data-question-id="${escapeHtml(question.id)}" aria-pressed="${isGreen}" aria-label="${escapeHtml(statusLabel)}" title="${escapeHtml(statusLabel)}">${isGreen ? icon('check', { size: 11 }) : ''}</button>
-    <textarea class="question-text" data-role="question-text" data-keyword-id="${escapeHtml(keywordId)}" data-question-id="${escapeHtml(question.id)}" rows="1" maxlength="600" spellcheck="true" aria-label="${escapeHtml(fmt(m.study.questionAria, { keyword: state.session.keywords[keywordId]?.text ?? '' }))}">${escapeHtml(question.text)}</textarea>
-    <button type="button" class="q-delete" data-action="delete-question" data-keyword-id="${escapeHtml(keywordId)}" data-question-id="${escapeHtml(question.id)}" aria-label="${escapeHtml(m.study.deleteQuestion)}" title="${escapeHtml(m.study.deleteQuestion)}">${icon('close', { size: 12 })}</button>
+  const ownerLabel = branchId ? getBranchLabel(keywordId, branchId) : getOwnerLabel(keywordId);
+  const branchAttr = branchId ? ` data-branch-id="${escapeHtml(branchId)}"` : '';
+  return `<div class="question ${isGreen ? 'is-green' : 'is-red'}${branchId ? ' branch-question' : ''}" data-question-id="${escapeHtml(question.id)}" data-keyword-id="${escapeHtml(keywordId)}"${branchAttr}>
+    <button type="button" class="q-status" data-action="toggle-question" data-keyword-id="${escapeHtml(keywordId)}"${branchAttr} data-question-id="${escapeHtml(question.id)}" aria-pressed="${isGreen}" aria-label="${escapeHtml(statusLabel)}" title="${escapeHtml(statusLabel)}">${isGreen ? icon('check', { size: 11 }) : ''}</button>
+    <textarea class="question-text" data-role="question-text" data-keyword-id="${escapeHtml(keywordId)}"${branchAttr} data-question-id="${escapeHtml(question.id)}" rows="1" maxlength="600" spellcheck="true" aria-label="${escapeHtml(fmt(m.study.questionAria, { keyword: ownerLabel }))}">${escapeHtml(question.text)}</textarea>
+    <button type="button" class="q-delete" data-action="delete-question" data-keyword-id="${escapeHtml(keywordId)}"${branchAttr} data-question-id="${escapeHtml(question.id)}" aria-label="${escapeHtml(m.study.deleteQuestion)}" title="${escapeHtml(m.study.deleteQuestion)}">${icon('close', { size: 12 })}</button>
   </div>`;
+}
+
+function getBranchLabel(keywordId, branchId) {
+  const branch = state.session?.keywords?.[keywordId]?.branches?.find((item) => item.id === branchId);
+  return branch?.text ?? getOwnerLabel(keywordId);
 }
 
 function renderNewChunkMarkup() {
@@ -847,6 +1030,7 @@ function pruneOpenQuestionForm() {
 
 function rerenderBoard() {
   pruneOpenQuestionForm();
+  hideDefinitionPopover();
   const board = app.querySelector('[data-board]');
   if (!board) return;
   board.innerHTML = renderBoardMarkup();
@@ -887,14 +1071,31 @@ function refreshStudyStats() {
 function updateCardProgress(keywordId, keyword) {
   const m = messages();
   const card = findByData('cardId', keywordId);
-  if (!card) return;
-  const total = keyword.questions.length;
-  const green = keyword.questions.filter((question) => question.status === 'green').length;
-  const progress = card.querySelector('[data-role="card-progress"]');
-  if (!progress) return;
-  progress.textContent = total > 0 ? `${green}/${total}` : '';
-  progress.classList.toggle('all-green', total > 0 && green === total);
-  progress.setAttribute('aria-label', total > 0 ? fmt(m.study.cardProgressAria, { green, total }) : m.study.noQuestionsAria);
+  if (card && keyword) {
+    const total = keyword.questions.length;
+    const green = keyword.questions.filter((question) => question.status === 'green').length;
+    const progress = card.querySelector('[data-role="card-progress"]');
+    if (!progress) return;
+    progress.textContent = total > 0 ? `${green}/${total}` : '';
+    progress.classList.toggle('all-green', total > 0 && green === total);
+    progress.setAttribute('aria-label', total > 0 ? fmt(m.study.cardProgressAria, { green, total }) : m.study.noQuestionsAria);
+    return;
+  }
+  const session = state.session;
+  const column = getColumn(session, keywordId);
+  if (!column) return;
+  const questions = Array.isArray(column.questions) ? column.questions : [];
+  const total = questions.length;
+  const green = questions.filter((question) => question.status === 'green').length;
+  const badge = Array.from(app.querySelectorAll('[data-chunk-progress]')).find((element) => element.dataset.chunkProgress === keywordId);
+  if (!badge) return;
+  if (total === 0) {
+    badge.remove();
+    return;
+  }
+  badge.textContent = `${green}/${total}`;
+  badge.classList.toggle('all-green', green === total);
+  badge.setAttribute('aria-label', fmt(m.study.cardProgressAria, { green, total }));
 }
 
 function updateQuestionElement(element, question) {
@@ -923,6 +1124,16 @@ function markCardMoved(keywordId, { focus = false } = {}) {
       if (input) input.focus({ preventScroll: true });
     }
     setTimeout(() => card.classList.remove('just-moved'), 1400);
+  });
+}
+
+function markChunkMoved(chunkId) {
+  requestAnimationFrame(() => {
+    const column = findByData('columnId', chunkId);
+    if (!column) return;
+    column.classList.add('just-moved');
+    column.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' });
+    setTimeout(() => column.classList.remove('just-moved'), 1400);
   });
 }
 
@@ -960,6 +1171,176 @@ function closeQuestionForm(card) {
   if (state.openQuestionFor === card.dataset.keywordId) state.openQuestionFor = null;
 }
 
+function setBranchPanelOpen(keywordId, force = undefined) {
+  const nextOpen = typeof force === 'boolean' ? force : state.openBranchFor !== keywordId;
+  state.openBranchFor = nextOpen ? keywordId : null;
+  app.querySelectorAll('.keyword-card').forEach((card) => {
+    if (card.dataset.keywordId === keywordId) {
+      card.classList.toggle('is-branch-open', nextOpen);
+      const toggle = card.querySelector('.branch-toggle');
+      if (toggle) toggle.setAttribute('aria-expanded', String(nextOpen));
+    } else if (nextOpen && card.classList.contains('is-branch-open')) {
+      card.classList.remove('is-branch-open');
+      const toggle = card.querySelector('.branch-toggle');
+      if (toggle) toggle.setAttribute('aria-expanded', 'false');
+    }
+  });
+  if (nextOpen) {
+    const card = findByData('cardId', keywordId);
+    const input = card?.querySelector('[data-role="new-branch-input"]');
+    if (input) {
+      input.focus({ preventScroll: true });
+      input.scrollIntoView({ block: 'nearest' });
+    }
+  }
+}
+
+function handleAddBranch(form) {
+  const session = state.session;
+  if (!session) return;
+  const keywordId = form.dataset.keywordId;
+  const keyword = session.keywords[keywordId];
+  const input = form.querySelector('[data-role="new-branch-input"]');
+  if (!keyword || !input) return;
+  const raw = input.value;
+  if (!normalizeWhitespace(raw)) {
+    input.focus();
+    return;
+  }
+  const branch = addBranch(session, keywordId, raw);
+  if (!branch) {
+    showToast(messages().toasts.duplicateBranch);
+    input.focus();
+    return;
+  }
+  dismissLegend();
+  input.value = '';
+  const card = findByData('cardId', keywordId);
+  const list = card?.querySelector('[data-branch-list]');
+  if (list) list.insertAdjacentHTML('beforeend', renderBranchItemMarkup(keyword, branch, messages()));
+  if (card) {
+    card.classList.add('has-branches');
+    const toggle = card.querySelector('.branch-toggle');
+    if (toggle) {
+      let count = toggle.querySelector('.branch-count');
+      if (!count) {
+        count = document.createElement('span');
+        count.className = 'branch-count';
+        count.dataset.role = 'branch-count';
+        toggle.appendChild(count);
+      }
+      count.textContent = String(keyword.branches.length);
+    }
+  }
+  queueSessionSave();
+  input.focus();
+  input.scrollIntoView({ block: 'nearest' });
+}
+
+function handleDeleteBranch(button) {
+  const session = state.session;
+  if (!session) return;
+  const keywordId = button.dataset.keywordId;
+  const branchId = button.dataset.branchId;
+  if (!removeBranch(session, keywordId, branchId)) return;
+  const item = button.closest('.branch-item');
+  if (item) item.remove();
+  const keyword = session.keywords[keywordId];
+  const card = findByData('cardId', keywordId);
+  if (card) {
+    if (!keyword?.branches?.length) {
+      card.classList.remove('has-branches');
+      const count = card.querySelector('.branch-count');
+      if (count) count.remove();
+    } else {
+      const count = card.querySelector('.branch-count');
+      if (count) count.textContent = String(keyword.branches.length);
+    }
+  }
+  queueSessionSave();
+}
+
+function handleToggleBranch(button) {
+  const session = state.session;
+  if (!session) return;
+  const { keywordId, branchId } = button.dataset;
+  const branch = toggleBranch(session, keywordId, branchId);
+  if (!branch) return;
+  const item = button.closest('.branch-item');
+  const isGreen = branch.status === 'green';
+  const m = messages();
+  const statusLabel = isGreen ? m.study.markRedBranch : m.study.markGreenBranch;
+  if (item) {
+    item.classList.toggle('is-green', isGreen);
+    item.classList.toggle('is-red', !isGreen);
+  }
+  button.setAttribute('aria-pressed', String(isGreen));
+  button.setAttribute('aria-label', statusLabel);
+  button.title = statusLabel;
+  button.innerHTML = isGreen ? icon('check', { size: 11 }) : '';
+  queueSessionSave();
+}
+
+function handleTakeOutBranch(button) {
+  const session = state.session;
+  if (!session) return;
+  const { keywordId, branchId } = button.dataset;
+  const keyword = promoteBranchToKeyword(session, keywordId, branchId);
+  if (!keyword) {
+    showToast(messages().toasts.duplicateKeyword);
+    return;
+  }
+  rerenderBoard();
+  queueSessionSave();
+  showToast(fmt(messages().toasts.branchTakenOut, { branch: keyword.text }));
+}
+
+function handleKeywordToBranch(form) {
+  const session = state.session;
+  if (!session) return;
+  const select = form.querySelector('[data-role="keyword-to-branch-select"]');
+  const keywordId = select?.value;
+  if (!keywordId) return;
+  const targetKeywordId = form.dataset.keywordId;
+  const branch = moveKeywordToBranch(session, keywordId, targetKeywordId);
+  if (!branch) {
+    showToast(messages().toasts.duplicateBranch);
+    return;
+  }
+  state.openBranchFor = targetKeywordId;
+  rerenderBoard();
+  queueSessionSave();
+  showToast(fmt(messages().toasts.keywordPutInBranch, { keyword: branch.text }));
+}
+
+function handleAddBranchQuestion(form) {
+  const m = messages();
+  const session = state.session;
+  if (!session) return;
+  const { keywordId, branchId } = form.dataset;
+  const input = form.querySelector('[data-role="new-branch-question-input"]');
+  if (!input) return;
+  const text = input.value.trim();
+  if (!text) {
+    input.focus();
+    return;
+  }
+  const question = addBranchQuestion(session, keywordId, branchId, text);
+  if (!question) return;
+  input.value = '';
+  autoGrow(input);
+  const item = form.closest('.branch-item');
+  const list = item?.querySelector('[data-branch-question-list]');
+  if (list) {
+    list.insertAdjacentHTML('beforeend', renderQuestionMarkup(question, keywordId, m, branchId));
+    autoGrowAll(list);
+  }
+  refreshStudyStats();
+  queueSessionSave();
+  input.focus();
+  input.scrollIntoView({ block: 'nearest' });
+}
+
 function handleAddQuestion(form) {
   const m = messages();
   const session = state.session;
@@ -974,6 +1355,7 @@ function handleAddQuestion(form) {
   }
   const question = addQuestion(session, keywordId, text);
   if (!question) return;
+  dismissLegend();
   input.value = '';
   autoGrow(input);
   const card = findByData('cardId', keywordId);
@@ -1011,15 +1393,16 @@ function handleAddKeyword(form) {
     input.focus();
     return;
   }
+  dismissLegend();
   input.value = '';
   const cards = app.querySelector('[data-column-cards="inbox"]');
   if (cards) {
     const empty = cards.querySelector('[data-column-empty]');
     if (empty) empty.remove();
     cards.insertAdjacentHTML('beforeend', renderKeywordCardMarkup(result.keyword));
-    const card = cards.lastElementChild;
-    autoGrowAll(card);
-    requestAnimationFrame(() => card.scrollIntoView({ block: 'nearest' }));
+    const added = cards.lastElementChild;
+    autoGrowAll(added);
+    requestAnimationFrame(() => added.scrollIntoView({ block: 'nearest' }));
   }
   refreshStudyStats();
   queueSessionSave();
@@ -1054,6 +1437,78 @@ function dissolveChunkFlow(chunkId) {
   }
 }
 
+function demoteChunkFlow(chunkId) {
+  const session = state.session;
+  if (!session) return;
+  const keyword = demoteChunkToKeyword(session, chunkId);
+  if (!keyword) return;
+  rerenderBoard();
+  queueSessionSave();
+  showToast(fmt(messages().toasts.chunkDemoted, { keyword: keyword.text }));
+}
+
+function handleDeleteKeyword(keywordId) {
+  const session = state.session;
+  if (!session || !removeKeyword(session, keywordId)) return;
+  pruneOpenQuestionForm();
+  rerenderBoard();
+  queueSessionSave();
+  showToast(messages().toasts.keywordDeleted);
+}
+
+function startKeywordEdit(keywordId) {
+  const session = state.session;
+  const keyword = session?.keywords?.[keywordId];
+  const card = findByData('cardId', keywordId);
+  const heading = card?.querySelector('.keyword-text');
+  if (!keyword || !heading || heading.tagName === 'INPUT') return;
+  hideDefinitionPopover();
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.className = `keyword-text keyword-edit-input ${keyword.custom ? 'is-custom' : ''}`;
+  input.value = keyword.text;
+  input.maxLength = 80;
+  input.setAttribute('aria-label', messages().study.editKeyword);
+  heading.replaceWith(input);
+  input.focus();
+  input.select();
+  let cancelled = false;
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      input.blur();
+    } else if (event.key === 'Escape') {
+      cancelled = true;
+      input.blur();
+    }
+  });
+  input.addEventListener('blur', () => {
+    const trimmed = input.value.trim();
+    if (!cancelled && trimmed && trimmed !== keyword.text) {
+      if (!renameKeyword(session, keywordId, trimmed)) {
+        showToast(messages().toasts.duplicateKeyword);
+      } else {
+        queueSessionSave();
+      }
+    }
+    const next = document.createElement('h3');
+    next.className = `keyword-text ${keyword.custom ? 'is-custom' : ''}`;
+    next.textContent = keyword.text;
+    input.replaceWith(next);
+  });
+}
+
+function moveOptionMarkup({ action, dataAttrs, iconName, accent = false, title, sub, depth = 0 }) {
+  const attrs = Object.entries(dataAttrs)
+    .map(([key, value]) => `data-${key}="${escapeHtml(value)}"`)
+    .join(' ');
+  return `<button type="button" class="move-option ${accent ? 'is-accent' : ''}" style="--move-depth:${depth}" data-action="${action}" ${attrs}>
+    <span class="move-option-icon ${accent ? 'accent' : ''}">${icon(iconName, { size: 17 })}</span>
+    <span class="move-option-copy"><strong>${escapeHtml(title)}</strong><small>${escapeHtml(sub)}</small></span>
+    ${icon('arrowRight', { size: 16 })}
+  </button>`;
+}
+
 function openMoveDialog(keywordId) {
   const m = messages();
   const session = state.session;
@@ -1064,17 +1519,31 @@ function openMoveDialog(keywordId) {
   for (const column of session.columns) {
     const isCurrent = column.id === current?.id;
     if (isCurrent) continue;
-    options.push(`<button type="button" class="move-option" data-action="move-to" data-keyword-id="${escapeHtml(keywordId)}" data-column-id="${escapeHtml(column.id)}">
-      <span class="move-option-icon">${column.id === INBOX_ID ? icon('book', { size: 17 }) : icon('sparkles', { size: 17 })}</span>
-      <span class="move-option-copy"><strong>${escapeHtml(column.title)}</strong><small>${escapeHtml(countKeywords(m, column.keywordIds.length))}</small></span>
-      ${icon('arrowRight', { size: 16 })}
-    </button>`);
+    const depth = column.id === INBOX_ID ? 0 : getChunkDepth(session, column.id);
+    options.push(
+      moveOptionMarkup({
+        action: 'move-to',
+        dataAttrs: { 'keyword-id': keywordId, 'column-id': column.id },
+        iconName: column.id === INBOX_ID ? 'book' : 'sparkles',
+        title: column.title,
+        sub: countKeywords(m, column.keywordIds.length),
+        depth,
+      }),
+    );
   }
-  options.push(`<button type="button" class="move-option is-accent" data-action="move-to" data-keyword-id="${escapeHtml(keywordId)}" data-column-id="__new__">
-    <span class="move-option-icon accent">${icon('plus', { size: 17 })}</span>
-    <span class="move-option-copy"><strong>${escapeHtml(m.study.moveDialog.newChunk)}</strong><small>${escapeHtml(m.study.moveDialog.newChunkSub)}</small></span>
-    ${icon('arrowRight', { size: 16 })}
-  </button>`);
+  options.push(
+    moveOptionMarkup({
+      action: 'move-to',
+      dataAttrs: { 'keyword-id': keywordId, 'column-id': '__new__' },
+      iconName: 'plus',
+      accent: true,
+      title: m.study.moveDialog.newChunk,
+      sub: m.study.moveDialog.newChunkSub,
+    }),
+  );
+  const branchNotice = keyword.branches?.length
+    ? `<p class="branch-notice">${escapeHtml(fmt(m.study.moveDialog.branchNotice, { keyword: keyword.text }))}</p>`
+    : '';
 
   moveDialog.innerHTML = `<div class="modal-card">
     <header class="modal-head">
@@ -1085,21 +1554,115 @@ function openMoveDialog(keywordId) {
       <button type="button" class="icon-btn" data-action="close-move" aria-label="${escapeHtml(m.study.moveDialog.closeAria)}">${icon('close', { size: 18 })}</button>
     </header>
     <p id="move-subtitle" class="modal-lead">${escapeHtml(m.study.moveDialog.subtitle)}</p>
+    ${branchNotice}
     <div id="move-options" class="move-options">${options.join('')}</div>
   </div>`;
   moveDialog.showModal();
 }
 
+function applyKeywordMove(session, keywordId, destinationColumnId) {
+  const keyword = session.keywords[keywordId];
+  if (!keyword) return { moved: false, promoted: null, createdChunk: false };
+  if (destinationColumnId === '__new__') {
+    if (keyword.branches?.length) {
+      const chunk = promoteKeywordToChunk(session, keywordId, null);
+      return { moved: Boolean(chunk), promoted: chunk, createdChunk: false };
+    }
+    const chunk = createChunk(session, { keywordId });
+    return { moved: Boolean(chunk), promoted: null, createdChunk: true };
+  }
+  if (destinationColumnId !== INBOX_ID && keyword.branches?.length) {
+    const chunk = promoteKeywordToChunk(session, keywordId, destinationColumnId);
+    if (chunk) return { moved: true, promoted: chunk, createdChunk: false };
+  }
+  return { moved: moveKeyword(session, keywordId, destinationColumnId), promoted: null, createdChunk: false };
+}
+
 function moveToDestination(keywordId, columnId) {
   if (moveDialog.open) moveDialog.close();
   const session = state.session;
-  if (!session || !session.keywords[keywordId]) return;
+  const keyword = session?.keywords?.[keywordId];
+  if (!session || !keyword) return;
   pruneOpenQuestionForm();
-  if (columnId === '__new__') createChunk(session, { keywordId });
-  else moveKeyword(session, keywordId, columnId);
+  const result = applyKeywordMove(session, keywordId, columnId);
+  if (result.moved) {
+    rerenderBoard();
+    queueSessionSave();
+    if (result.promoted) {
+      markChunkMoved(result.promoted.id);
+      showToast(fmt(messages().toasts.keywordBecameChunk, { keyword: keyword.text }));
+    } else {
+      markCardMoved(keywordId);
+      if (result.createdChunk) showToast(messages().toasts.newChunk);
+    }
+  }
+}
+
+function openMoveChunkDialog(chunkId) {
+  const m = messages();
+  const session = state.session;
+  const chunk = getColumn(session, chunkId);
+  if (!chunk || chunk.isInbox) return;
+  const currentParent = chunk.parentId ?? null;
+  const options = [];
+  if (currentParent !== null) {
+    options.push(
+      moveOptionMarkup({
+        action: 'move-chunk-to',
+        dataAttrs: { 'chunk-id': chunkId, 'parent-id': '__root__' },
+        iconName: 'book',
+        title: m.study.moveChunkDialog.topLevel,
+        sub: m.study.moveChunkDialog.topLevelSub,
+      }),
+    );
+  }
+  for (const column of session.columns) {
+    if (column.isInbox || column.id === chunkId) continue;
+    if (column.id === currentParent) continue;
+    if (!canNestChunk(session, chunkId, column.id)) continue;
+    const depth = getChunkDepth(session, column.id);
+    options.push(
+      moveOptionMarkup({
+        action: 'move-chunk-to',
+        dataAttrs: { 'chunk-id': chunkId, 'parent-id': column.id },
+        iconName: 'sparkles',
+        title: column.title,
+        sub: countKeywords(m, column.keywordIds.length),
+        depth,
+      }),
+    );
+  }
+  const optionsMarkup = options.length
+    ? options.join('')
+    : `<p class="move-empty">${escapeHtml(m.study.moveChunkDialog.subtitle)}</p>`;
+
+  moveDialog.innerHTML = `<div class="modal-card">
+    <header class="modal-head">
+      <div>
+        <p class="eyebrow">${escapeHtml(m.study.moveChunkDialog.eyebrow)}</p>
+        <h2 id="move-title" class="modal-title">${escapeHtml(fmt(m.study.moveChunkDialog.title, { chunk: chunk.title }))}</h2>
+      </div>
+      <button type="button" class="icon-btn" data-action="close-move" aria-label="${escapeHtml(m.study.moveChunkDialog.closeAria)}">${icon('close', { size: 18 })}</button>
+    </header>
+    <p id="move-subtitle" class="modal-lead">${escapeHtml(m.study.moveChunkDialog.subtitle)}</p>
+    <div id="move-options" class="move-options">${optionsMarkup}</div>
+  </div>`;
+  moveDialog.showModal();
+}
+
+function moveChunkToDestination(chunkId, parentRaw) {
+  if (moveDialog.open) moveDialog.close();
+  const session = state.session;
+  const chunk = getColumn(session, chunkId);
+  if (!session || !chunk || chunk.isInbox) return;
+  const parentId = !parentRaw || parentRaw === '__root__' ? null : parentRaw;
+  pruneOpenQuestionForm();
+  if (!moveChunk(session, chunkId, parentId)) return;
   rerenderBoard();
   queueSessionSave();
-  markCardMoved(keywordId);
+  markChunkMoved(chunkId);
+  const parent = parentId ? getColumn(session, parentId) : null;
+  showToast(parent ? fmt(messages().toasts.chunkNested, { chunk: parent.title }) : messages().toasts.chunkUnnested);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1107,100 +1670,197 @@ function moveToDestination(keywordId, columnId) {
 /* -------------------------------------------------------------------------- */
 
 function clearDropHints() {
-  app.querySelectorAll('.drag-over').forEach((element) => element.classList.remove('drag-over'));
-  app.querySelectorAll('.drop-before').forEach((element) => element.classList.remove('drop-before'));
+  app.querySelectorAll('.drag-over, .drag-over-root, .drop-before').forEach((element) => {
+    element.classList.remove('drag-over', 'drag-over-root', 'drop-before');
+  });
+  const board = app.querySelector('[data-board]');
+  if (board) board.classList.remove('drag-over-root');
 }
 
 function finishDrag() {
-  state.draggingId = null;
+  state.drag = null;
   clearDropHints();
   app.querySelectorAll('.is-dragging').forEach((element) => element.classList.remove('is-dragging'));
   state.suppressClickUntil = Date.now() + 300;
 }
 
 function handleDragStart(event) {
-  const handle = event.target.closest?.('[data-role="drag-handle"]');
-  if (!handle || state.session?.stage !== STAGES.studying) return;
-  const card = handle.closest('[data-card-id]');
-  if (!card) return;
-  state.draggingId = card.dataset.cardId;
+  if (state.session?.stage !== STAGES.studying) return;
+  const chunkHandle = event.target.closest?.('[data-role="chunk-drag-handle"]');
+  const cardHandle = chunkHandle ? null : event.target.closest?.('[data-role="drag-handle"]');
+  const handle = chunkHandle || cardHandle;
+  if (!handle) return;
+  let draggedEl = null;
+  if (chunkHandle) {
+    const column = chunkHandle.closest('[data-column-id]');
+    if (!column || column.dataset.columnId === INBOX_ID) return;
+    state.drag = { type: 'chunk', id: column.dataset.columnId };
+    draggedEl = column;
+  } else {
+    const card = cardHandle.closest('[data-card-id]');
+    if (!card) return;
+    state.drag = { type: 'keyword', id: card.dataset.cardId };
+    draggedEl = card;
+  }
+  dismissLegend();
   state.suppressClickUntil = Date.now() + 300;
   if (event.dataTransfer) {
     event.dataTransfer.effectAllowed = 'move';
-    event.dataTransfer.setData('text/plain', state.draggingId);
+    event.dataTransfer.setData('text/plain', state.drag.id);
     try {
-      const rect = card.getBoundingClientRect();
-      event.dataTransfer.setDragImage(card, Math.max(8, event.clientX - rect.left), Math.min(rect.height - 8, Math.max(8, event.clientY - rect.top)));
+      const rect = draggedEl.getBoundingClientRect();
+      event.dataTransfer.setDragImage(draggedEl, Math.max(8, event.clientX - rect.left), Math.min(rect.height - 8, Math.max(8, event.clientY - rect.top)));
     } catch {
       // Some browsers do not allow custom drag images.
     }
   }
-  requestAnimationFrame(() => card.classList.add('is-dragging'));
+  requestAnimationFrame(() => draggedEl.classList.add('is-dragging'));
 }
 
 function handleDragOver(event) {
-  if (!state.draggingId) return;
+  const drag = state.drag;
+  if (!drag) return;
   const newZone = event.target.closest?.('[data-new-chunk-drop]');
   const column = event.target.closest?.('[data-column-id]');
-  if (!newZone && !column) return;
-  event.preventDefault();
-  if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+  const boardEl = event.target.closest?.('[data-board]');
+  const session = state.session;
+  if (!session) return;
 
-  const target = newZone || column;
-  app.querySelectorAll('.drag-over').forEach((element) => {
-    if (element !== target) element.classList.remove('drag-over');
-  });
-  target.classList.add('drag-over');
+  if (drag.type === 'keyword') {
+    if (!newZone && !column) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+    const target = newZone || column;
+    app.querySelectorAll('.drag-over').forEach((element) => {
+      if (element !== target) element.classList.remove('drag-over');
+    });
+    target.classList.add('drag-over');
+    const hoveredCard = event.target.closest?.('[data-card-id]');
+    const draggingKeyword = session.keywords?.[drag.id];
+    const willPromote = Boolean(column && column.dataset.columnId !== INBOX_ID && draggingKeyword?.branches?.length);
+    app.querySelectorAll('.drop-before').forEach((element) => {
+      if (element !== hoveredCard) element.classList.remove('drop-before');
+    });
+    if (column && hoveredCard && hoveredCard.dataset.cardId !== drag.id && !willPromote) hoveredCard.classList.add('drop-before');
+    return;
+  }
 
-  const hoveredCard = event.target.closest?.('[data-card-id]');
-  app.querySelectorAll('.drop-before').forEach((element) => {
-    if (element !== hoveredCard) element.classList.remove('drop-before');
-  });
-  if (column && hoveredCard && hoveredCard.dataset.cardId !== state.draggingId) hoveredCard.classList.add('drop-before');
+  if (drag.type === 'chunk') {
+    let highlight = null;
+    let rootDrop = false;
+    if (newZone) {
+      rootDrop = true;
+      highlight = newZone;
+    } else if (column) {
+      const targetId = column.dataset.columnId;
+      if (targetId === INBOX_ID) {
+        rootDrop = true;
+        highlight = column;
+      } else if (canNestChunk(session, drag.id, targetId)) {
+        highlight = column;
+      } else {
+        return;
+      }
+    } else if (boardEl) {
+      rootDrop = true;
+      highlight = boardEl;
+    } else {
+      return;
+    }
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+    app.querySelectorAll('.drag-over, .drag-over-root').forEach((element) => {
+      if (element !== highlight) element.classList.remove('drag-over', 'drag-over-root');
+    });
+    if (rootDrop) highlight.classList.add('drag-over-root');
+    else highlight.classList.add('drag-over');
+  }
 }
 
 function handleDragLeave(event) {
-  if (!state.draggingId) return;
+  if (!state.drag) return;
   const zone = event.target.closest?.('[data-new-chunk-drop], [data-column-id]');
   if (!zone) return;
   if (event.relatedTarget && zone.contains(event.relatedTarget)) return;
-  zone.classList.remove('drag-over');
+  zone.classList.remove('drag-over', 'drag-over-root');
   if (zone.matches?.('[data-column-id]')) zone.querySelectorAll('.drop-before').forEach((element) => element.classList.remove('drop-before'));
 }
 
 function handleDrop(event) {
-  if (!state.draggingId) return;
+  const drag = state.drag;
+  if (!drag) return;
   const newZone = event.target.closest?.('[data-new-chunk-drop]');
   const column = event.target.closest?.('[data-column-id]');
-  if (!newZone && !column) return;
-  event.preventDefault();
-
+  const boardEl = event.target.closest?.('[data-board]');
   const session = state.session;
-  const keywordId = state.draggingId;
-  const hoveredCard = event.target.closest?.('[data-card-id]');
-  let moved = false;
-  let createdChunk = false;
+  if (!session) return;
 
-  if (newZone) {
-    pruneOpenQuestionForm();
-    createChunk(session, { keywordId });
-    moved = true;
-    createdChunk = true;
-  } else if (column) {
-    if (hoveredCard && hoveredCard.dataset.cardId === keywordId) {
+  if (drag.type === 'keyword') {
+    if (!newZone && !column) return;
+    event.preventDefault();
+    const keywordId = drag.id;
+    const keyword = session.keywords[keywordId];
+    if (!keyword) {
       finishDrag();
       return;
     }
-    pruneOpenQuestionForm();
-    const beforeId = hoveredCard?.dataset.cardId ?? null;
-    moved = moveKeyword(session, keywordId, column.dataset.columnId, beforeId);
+    const hoveredCard = event.target.closest?.('[data-card-id]');
+    let result = { moved: false, promoted: null, createdChunk: false };
+    if (newZone) {
+      pruneOpenQuestionForm();
+      result = applyKeywordMove(session, keywordId, '__new__');
+    } else if (column) {
+      if (hoveredCard && hoveredCard.dataset.cardId === keywordId) {
+        finishDrag();
+        return;
+      }
+      pruneOpenQuestionForm();
+      if (column.dataset.columnId === INBOX_ID) {
+        result = { moved: moveKeyword(session, keywordId, INBOX_ID, hoveredCard?.dataset.cardId ?? null), promoted: null, createdChunk: false };
+      } else if (keyword.branches?.length) {
+        const chunk = promoteKeywordToChunk(session, keywordId, column.dataset.columnId);
+        result = { moved: Boolean(chunk), promoted: chunk, createdChunk: false };
+        if (!chunk) result.moved = moveKeyword(session, keywordId, column.dataset.columnId, hoveredCard?.dataset.cardId ?? null);
+      } else {
+        result = { moved: moveKeyword(session, keywordId, column.dataset.columnId, hoveredCard?.dataset.cardId ?? null), promoted: null, createdChunk: false };
+      }
+    }
+    const keywordText = keyword.text;
+    finishDrag();
+    if (result.moved) {
+      rerenderBoard();
+      queueSessionSave();
+      if (result.promoted) {
+        markChunkMoved(result.promoted.id);
+        showToast(fmt(messages().toasts.keywordBecameChunk, { keyword: keywordText }));
+      } else {
+        markCardMoved(keywordId);
+        if (result.createdChunk) showToast(messages().toasts.newChunk);
+      }
+    }
+    return;
   }
-  finishDrag();
-  if (moved) {
+
+  if (drag.type === 'chunk') {
+    if (!newZone && !column && !boardEl) return;
+    event.preventDefault();
+    const chunkId = drag.id;
+    let parentId = null;
+    if (column && column.dataset.columnId !== INBOX_ID) {
+      const targetId = column.dataset.columnId;
+      if (!canNestChunk(session, chunkId, targetId)) {
+        finishDrag();
+        return;
+      }
+      parentId = targetId;
+    }
+    finishDrag();
+    if (!moveChunk(session, chunkId, parentId)) return;
     rerenderBoard();
     queueSessionSave();
-    markCardMoved(keywordId);
-    if (createdChunk) showToast(messages().toasts.newChunk);
+    markChunkMoved(chunkId);
+    const parent = parentId ? getColumn(session, parentId) : null;
+    showToast(parent ? fmt(messages().toasts.chunkNested, { chunk: parent.title }) : messages().toasts.chunkUnnested);
   }
 }
 
@@ -1342,6 +2002,7 @@ function renderTesting() {
             <span class="stat-pill">${escapeHtml(fmt(t.marks, { count: maxScore }))}</span>
             <span class="stat-pill pill-strong" data-test-answered>${escapeHtml(fmt(t.answered, { answered, total: questions.length }))}</span>
           </div>
+          <button type="button" class="btn btn-ghost btn-sm" data-action="save-for-later">${escapeHtml(m.saved.saveForLater)}</button>
           <button type="button" class="btn btn-quiet btn-sm" data-action="new-session">${escapeHtml(m.common.startOver)}</button>
         </div>
       </header>
@@ -1919,6 +2580,10 @@ async function resetToSetup({ prefill = '' } = {}) {
   state.pendingStart = false;
   state.setupError = null;
   state.openQuestionFor = null;
+  state.openBranchFor = null;
+  state.legendHidden = false;
+  state.definitionErrors.clear();
+  hideDefinitionPopover();
   stopLoaderRotation();
   persistSessionSoon.cancel();
   persistDraftSoon.cancel();
@@ -1963,6 +2628,62 @@ async function handleStudyAgain() {
 }
 
 /* -------------------------------------------------------------------------- */
+/*                              Saved sessions                                */
+/* -------------------------------------------------------------------------- */
+
+async function handleSaveForLater() {
+  const session = state.session;
+  if (!session) return;
+  const now = Date.now();
+  const snapshot = { ...session };
+  if (snapshot.stage === STAGES.studying && snapshot.studyTimer) snapshot.studyTimer = pauseTimer(snapshot.studyTimer, now);
+  if (snapshot.stage === STAGES.testing && snapshot.testTimer) snapshot.testTimer = pauseTimer(snapshot.testTimer, now);
+  const existed = state.savedSessions.some((item) => item.id === session.id);
+  const wasFull = state.savedSessions.length >= 3;
+  state.savedSessions = addSavedSession(state.savedSessions, snapshot, now);
+  await saveValue(STORAGE_KEYS.savedSessions, state.savedSessions);
+  persistSessionSoon.cancel();
+  persistDraftSoon.cancel();
+  state.session = null;
+  state.openQuestionFor = null;
+  state.openBranchFor = null;
+  state.legendHidden = false;
+  hideDefinitionPopover();
+  await clearAllAlarms();
+  await removeValue(STORAGE_KEYS.session);
+  showToast(messages().toasts.sessionSaved);
+  renderSetup();
+}
+
+async function handleLoadSavedSession(sessionId) {
+  const raw = state.savedSessions.find((item) => item.id === sessionId);
+  if (!raw) return;
+  const now = Date.now();
+  const restored = restoreSession(raw, now);
+  if (!restored) {
+    showToast(messages().toasts.loadSessionFailed);
+    return;
+  }
+  if (restored.stage === STAGES.studying && restored.studyTimer) restored.studyTimer = resumeTimer(restored.studyTimer, now);
+  if (restored.stage === STAGES.testing && restored.testTimer) restored.testTimer = resumeTimer(restored.testTimer, now);
+  state.savedSessions = removeSavedSession(state.savedSessions, sessionId);
+  await saveValue(STORAGE_KEYS.savedSessions, state.savedSessions);
+  await clearAllAlarms();
+  state.session = restored;
+  state.openQuestionFor = null;
+  state.openBranchFor = null;
+  state.legendHidden = false;
+  await persistSessionNow();
+  await resumeSession();
+}
+
+async function handleDeleteSavedSession(sessionId) {
+  state.savedSessions = removeSavedSession(state.savedSessions, sessionId);
+  await saveValue(STORAGE_KEYS.savedSessions, state.savedSessions);
+  renderSetup();
+}
+
+/* -------------------------------------------------------------------------- */
 /*                     Popup start requests & live settings                   */
 /* -------------------------------------------------------------------------- */
 
@@ -1981,6 +2702,10 @@ async function launchRequestedSession(subjectInput) {
   state.pendingStart = false;
   state.setupError = null;
   state.openQuestionFor = null;
+  state.openBranchFor = null;
+  state.legendHidden = false;
+  state.definitionErrors.clear();
+  hideDefinitionPopover();
   stopLoaderRotation();
   persistSessionSoon.cancel();
   persistDraftSoon.cancel();
@@ -2039,6 +2764,8 @@ async function resumeSession() {
     renderSetup();
     return;
   }
+  state.openBranchFor = null;
+  hideDefinitionPopover();
 
   if (session.stage === STAGES.studying) {
     if (isTimerExpired(session.studyTimer, now)) await beginTestGeneration();
@@ -2075,6 +2802,199 @@ async function resumeSession() {
 }
 
 /* -------------------------------------------------------------------------- */
+/*                              Keyword definitions                           */
+/* -------------------------------------------------------------------------- */
+
+function hideDefinitionPopover() {
+  if (state.definitionHoverTimer) {
+    clearTimeout(state.definitionHoverTimer);
+    state.definitionHoverTimer = null;
+  }
+  if (state.definitionHideTimer) {
+    clearTimeout(state.definitionHideTimer);
+    state.definitionHideTimer = null;
+  }
+  state.defining = { keywordId: null, pinned: false };
+  if (definitionPopover) {
+    definitionPopover.hidden = true;
+    definitionPopover.classList.remove('is-pinned');
+  }
+}
+
+function definitionStateFor(keyword, keywordId) {
+  const currentLang = lang();
+  if (keyword.definition && keyword.definitionLang === currentLang) return { status: 'ready', text: keyword.definition };
+  if (state.definitionRequests.has(keywordId)) return { status: 'loading' };
+  if (state.definitionErrors.has(keywordId)) return { status: 'error', text: state.definitionErrors.get(keywordId) };
+  return { status: 'idle' };
+}
+
+function paintDefinitionPopover() {
+  if (!definitionPopover) return;
+  const { keywordId } = state.defining;
+  if (!keywordId) {
+    definitionPopover.hidden = true;
+    return;
+  }
+  const session = state.session;
+  const keyword = session?.keywords?.[keywordId];
+  if (!keyword) {
+    hideDefinitionPopover();
+    return;
+  }
+  const m = messages();
+  const status = definitionStateFor(keyword, keywordId);
+  let body;
+  if (status.status === 'ready') {
+    body = `<span class="definition-text">${escapeHtml(status.text)}</span>`;
+  } else if (status.status === 'error') {
+    body = `<span class="definition-error">${escapeHtml(m.study.definitionError)} ${escapeHtml(status.text)} <span class="definition-retry">${escapeHtml(m.study.definitionRetry)}</span></span>`;
+  } else {
+    body = `<span class="definition-loading">${escapeHtml(m.study.definitionLoading)}</span>`;
+  }
+  definitionPopover.innerHTML = `<p class="definition-kicker">${escapeHtml(m.study.definitionLabel)}</p>
+    <p class="definition-keyword">${escapeHtml(keyword.text)}</p>
+    <p class="definition-body">${body}</p>`;
+  definitionPopover.hidden = false;
+  positionDefinitionPopover();
+}
+
+function positionDefinitionPopover() {
+  if (!definitionPopover || definitionPopover.hidden) return;
+  const { keywordId } = state.defining;
+  if (!keywordId) return;
+  const card = findByData('cardId', keywordId);
+  const anchor = card?.querySelector('.keyword-text');
+  if (!anchor) {
+    hideDefinitionPopover();
+    return;
+  }
+  const rect = anchor.getBoundingClientRect();
+  if (rect.bottom < 0 || rect.top > window.innerHeight) {
+    hideDefinitionPopover();
+    return;
+  }
+  const margin = 10;
+  const popRect = definitionPopover.getBoundingClientRect();
+  const width = popRect.width || Math.min(320, window.innerWidth - margin * 2);
+  const height = popRect.height || 96;
+  let left = rect.left + rect.width / 2 - width / 2;
+  left = Math.min(Math.max(margin, left), Math.max(margin, window.innerWidth - width - margin));
+  let top = rect.bottom + 8;
+  if (top + height > window.innerHeight - margin) top = Math.max(margin, rect.top - height - 8);
+  definitionPopover.style.left = `${Math.round(left)}px`;
+  definitionPopover.style.top = `${Math.round(top)}px`;
+}
+
+function requestKeywordDefinition(keywordId, session) {
+  if (state.definitionRequests.has(keywordId)) return;
+  const keyword = session?.keywords?.[keywordId];
+  if (!keyword) return;
+  const promise = generateKeywordDefinition({
+    subject: session.subject,
+    keyword: keyword.text,
+    apiKey: state.settings.apiKey,
+    model: state.settings.model,
+    language: lang(),
+    reasoningEffort: state.settings.reasoningEffort,
+  })
+    .then((definition) => {
+      if (state.session !== session || !session.keywords[keywordId]) return;
+      setKeywordDefinition(session, keywordId, definition, lang());
+      state.definitionErrors.delete(keywordId);
+      queueSessionSave();
+    })
+    .catch((error) => {
+      if (state.session !== session) return;
+      state.definitionErrors.set(keywordId, describeAIError(error, lang()));
+    })
+    .finally(() => {
+      state.definitionRequests.delete(keywordId);
+      if (state.defining.keywordId === keywordId) paintDefinitionPopover();
+    });
+  state.definitionRequests.set(keywordId, promise);
+}
+
+function openDefinitionPopover(keywordId, { pinned = false, retry = false } = {}) {
+  const session = state.session;
+  const keyword = session?.keywords?.[keywordId];
+  if (!keyword) return;
+  if (state.definitionHoverTimer) {
+    clearTimeout(state.definitionHoverTimer);
+    state.definitionHoverTimer = null;
+  }
+  if (state.definitionHideTimer) {
+    clearTimeout(state.definitionHideTimer);
+    state.definitionHideTimer = null;
+  }
+  if (retry) state.definitionErrors.delete(keywordId);
+  state.defining = { keywordId, pinned };
+  if (definitionPopover) definitionPopover.classList.toggle('is-pinned', pinned);
+  const status = definitionStateFor(keyword, keywordId);
+  if (status.status === 'idle') requestKeywordDefinition(keywordId, session);
+  paintDefinitionPopover();
+}
+
+function handleDefinitionHoverStart(event) {
+  if (state.drag) return;
+  const text = event.target.closest?.('.keyword-text');
+  if (!text) return;
+  if (state.defining.pinned) return;
+  const card = text.closest('.keyword-card');
+  if (!card) return;
+  if (event.relatedTarget && text.contains(event.relatedTarget)) return;
+  if (state.definitionHideTimer) {
+    clearTimeout(state.definitionHideTimer);
+    state.definitionHideTimer = null;
+  }
+  if (state.definitionHoverTimer) clearTimeout(state.definitionHoverTimer);
+  state.definitionHoverTimer = setTimeout(() => {
+    state.definitionHoverTimer = null;
+    if (state.drag || !text.isConnected) return;
+    if (state.defining.pinned) return;
+    openDefinitionPopover(card.dataset.cardId, { pinned: false });
+  }, 650);
+}
+
+function handleDefinitionHoverOut(event) {
+  const text = event.target.closest?.('.keyword-text');
+  if (!text) return;
+  if (event.relatedTarget && text.contains(event.relatedTarget)) return;
+  if (state.definitionHoverTimer) {
+    clearTimeout(state.definitionHoverTimer);
+    state.definitionHoverTimer = null;
+  }
+  if (state.defining.pinned) return;
+  if (state.defining.keywordId) {
+    state.definitionHideTimer = setTimeout(() => {
+      state.definitionHideTimer = null;
+      if (!state.defining.pinned) hideDefinitionPopover();
+    }, 140);
+  }
+}
+
+function handleKeywordContextMenu(event) {
+  const card = event.target.closest?.('.keyword-card');
+  if (!card) return;
+  if (event.target.closest?.('input, textarea, button, form, .question, .branch-panel, .add-question-form')) return;
+  event.preventDefault();
+  dismissLegend();
+  const keywordId = card.dataset.cardId;
+  if (!state.session?.keywords?.[keywordId]) return;
+  openDefinitionPopover(keywordId, { pinned: true, retry: state.definitionErrors.has(keywordId) });
+}
+
+function handleDocumentPointerDown(event) {
+  const target = event.target;
+  if (!(target instanceof Element)) return;
+  if (state.definitionHoverTimer) {
+    clearTimeout(state.definitionHoverTimer);
+    state.definitionHoverTimer = null;
+  }
+  if (state.defining.keywordId) hideDefinitionPopover();
+}
+
+/* -------------------------------------------------------------------------- */
 /*                              Event delegation                              */
 /* -------------------------------------------------------------------------- */
 
@@ -2082,7 +3002,7 @@ function handleActionClick(event) {
   const target = event.target.closest?.('[data-action]');
   if (!target) return;
   const action = target.dataset.action;
-  if (Date.now() < state.suppressClickUntil && ['add-chunk', 'open-move'].includes(action)) return;
+  if (Date.now() < state.suppressClickUntil && ['add-chunk', 'open-move', 'open-move-chunk'].includes(action)) return;
   const m = messages();
 
   switch (action) {
@@ -2141,6 +3061,30 @@ function handleActionClick(event) {
     case 'dissolve-chunk':
       dissolveChunkFlow(target.dataset.chunkId);
       break;
+    case 'demote-chunk':
+      demoteChunkFlow(target.dataset.chunkId);
+      break;
+    case 'save-for-later':
+      handleSaveForLater();
+      break;
+    case 'load-saved':
+      handleLoadSavedSession(target.dataset.sessionId);
+      break;
+    case 'delete-saved':
+      handleDeleteSavedSession(target.dataset.sessionId);
+      break;
+    case 'edit-keyword':
+      startKeywordEdit(target.dataset.keywordId);
+      break;
+    case 'delete-keyword':
+      handleDeleteKeyword(target.dataset.keywordId);
+      break;
+    case 'toggle-branch':
+      handleToggleBranch(target);
+      break;
+    case 'take-out-branch':
+      handleTakeOutBranch(target);
+      break;
     case 'open-move':
       openMoveDialog(target.dataset.keywordId);
       break;
@@ -2150,17 +3094,32 @@ function handleActionClick(event) {
     case 'move-to':
       moveToDestination(target.dataset.keywordId, target.dataset.columnId);
       break;
+    case 'open-move-chunk':
+      openMoveChunkDialog(target.dataset.chunkId);
+      break;
+    case 'move-chunk-to':
+      moveChunkToDestination(target.dataset.chunkId, target.dataset.parentId);
+      break;
+    case 'toggle-branch-panel':
+      setBranchPanelOpen(target.dataset.keywordId);
+      break;
+    case 'delete-branch':
+      handleDeleteBranch(target);
+      break;
     case 'open-question-form':
       setQuestionFormOpen(target.dataset.keywordId);
       break;
     case 'toggle-question': {
       const session = state.session;
       if (!session) break;
-      const question = toggleQuestion(session, target.dataset.keywordId, target.dataset.questionId);
+      const { keywordId, branchId, questionId } = target.dataset;
+      const question = branchId
+        ? toggleBranchQuestion(session, keywordId, branchId, questionId)
+        : toggleQuestion(session, keywordId, questionId);
       if (!question) break;
       const questionEl = target.closest('.question');
       if (questionEl) updateQuestionElement(questionEl, question);
-      updateCardProgress(target.dataset.keywordId, session.keywords[target.dataset.keywordId]);
+      updateCardProgress(keywordId, session.keywords[keywordId] ?? getColumn(session, keywordId));
       refreshStudyStats();
       queueSessionSave();
       break;
@@ -2168,10 +3127,14 @@ function handleActionClick(event) {
     case 'delete-question': {
       const session = state.session;
       if (!session) break;
-      if (removeQuestion(session, target.dataset.keywordId, target.dataset.questionId)) {
+      const { keywordId, branchId, questionId } = target.dataset;
+      const removed = branchId
+        ? removeBranchQuestion(session, keywordId, branchId, questionId)
+        : removeQuestion(session, keywordId, questionId);
+      if (removed) {
         const questionEl = target.closest('.question');
         if (questionEl) questionEl.remove();
-        updateCardProgress(target.dataset.keywordId, session.keywords[target.dataset.keywordId]);
+        updateCardProgress(keywordId, session.keywords[keywordId] ?? getColumn(session, keywordId));
         refreshStudyStats();
         queueSessionSave();
       }
@@ -2245,6 +3208,21 @@ function handleSubmit(event) {
     handleAddQuestion(form);
     return;
   }
+  if (form.dataset.form === 'add-branch') {
+    event.preventDefault();
+    handleAddBranch(form);
+    return;
+  }
+  if (form.dataset.form === 'add-branch-question') {
+    event.preventDefault();
+    handleAddBranchQuestion(form);
+    return;
+  }
+  if (form.dataset.form === 'keyword-to-branch') {
+    event.preventDefault();
+    handleKeywordToBranch(form);
+    return;
+  }
   if (form.dataset.form === 'add-keyword') {
     event.preventDefault();
     handleAddKeyword(form);
@@ -2283,16 +3261,29 @@ function handleInput(event) {
     return;
   }
 
-  if (target.matches('[data-role="new-question-input"]')) {
+  if (target.matches('[data-role="new-question-input"], [data-role="new-branch-question-input"]')) {
     autoGrow(target);
     return;
   }
   if (target.matches('[data-role="new-keyword-input"]')) return;
+  if (target.matches('[data-role="new-branch-input"]')) return;
+
+  if (target.matches('[data-role="branch-text"]')) {
+    const session = state.session;
+    if (!session) return;
+    updateBranch(session, target.dataset.keywordId, target.dataset.branchId, target.value);
+    queueSessionSave();
+    return;
+  }
 
   if (target.matches('[data-role="question-text"]')) {
     const session = state.session;
     if (!session) return;
-    updateQuestion(session, target.dataset.keywordId, target.dataset.questionId, target.value);
+    if (target.dataset.branchId) {
+      updateBranchQuestion(session, target.dataset.keywordId, target.dataset.branchId, target.dataset.questionId, target.value);
+    } else {
+      updateQuestion(session, target.dataset.keywordId, target.dataset.questionId, target.value);
+    }
     autoGrow(target);
     queueSessionSave();
     return;
@@ -2335,8 +3326,52 @@ function handleFocusOut(event) {
     return;
   }
 
+  if (target.matches('[data-role="new-branch-input"]')) {
+    const card = target.closest('.keyword-card');
+    setTimeout(() => {
+      if (!card || !card.isConnected) return;
+      const currentInput = card.querySelector('[data-role="new-branch-input"]');
+      if (document.activeElement === currentInput) return;
+      if (currentInput && !currentInput.value.trim() && !card.querySelector('.branch-item')) {
+        card.classList.remove('is-branch-open');
+        const toggle = card.querySelector('.branch-toggle');
+        if (toggle) toggle.setAttribute('aria-expanded', 'false');
+        if (state.openBranchFor === card.dataset.keywordId) state.openBranchFor = null;
+      }
+    }, 0);
+    return;
+  }
+
   const session = state.session;
   if (!session) return;
+
+  if (target.matches('[data-role="branch-text"]')) {
+    const keywordId = target.dataset.keywordId;
+    const branchId = target.dataset.branchId;
+    const trimmed = target.value.trim();
+    if (!trimmed) {
+      if (removeBranch(session, keywordId, branchId)) {
+        const item = target.closest('.branch-item');
+        if (item) item.remove();
+        const keyword = session.keywords[keywordId];
+        const card = findByData('cardId', keywordId);
+        if (card && !keyword?.branches?.length) {
+          card.classList.remove('has-branches');
+          const count = card.querySelector('.branch-count');
+          if (count) count.remove();
+        } else if (card && keyword) {
+          const count = card.querySelector('.branch-count');
+          if (count) count.textContent = String(keyword.branches.length);
+        }
+        queueSessionSave();
+      }
+    } else if (trimmed !== target.value) {
+      target.value = trimmed;
+      updateBranch(session, keywordId, branchId, trimmed);
+      queueSessionSave();
+    }
+    return;
+  }
 
   if (target.matches('[data-role="chunk-title"]')) {
     normalizeChunkTitle(session, target.dataset.chunkId);
@@ -2349,15 +3384,18 @@ function handleFocusOut(event) {
   if (target.matches('[data-role="question-text"]')) {
     const questionEl = target.closest('.question');
     const trimmed = target.value.trim();
+    const { keywordId, branchId, questionId } = target.dataset;
     if (!trimmed) {
-      removeQuestion(session, target.dataset.keywordId, target.dataset.questionId);
+      if (branchId) removeBranchQuestion(session, keywordId, branchId, questionId);
+      else removeQuestion(session, keywordId, questionId);
       if (questionEl) questionEl.remove();
-      updateCardProgress(target.dataset.keywordId, session.keywords[target.dataset.keywordId]);
+      updateCardProgress(keywordId, session.keywords[keywordId] ?? getColumn(session, keywordId));
       refreshStudyStats();
       queueSessionSave();
     } else if (trimmed !== target.value) {
       target.value = trimmed;
-      updateQuestion(session, target.dataset.keywordId, target.dataset.questionId, trimmed);
+      if (branchId) updateBranchQuestion(session, keywordId, branchId, questionId, trimmed);
+      else updateQuestion(session, keywordId, questionId, trimmed);
       autoGrow(target);
       queueSessionSave();
     }
@@ -2368,15 +3406,28 @@ function handleKeyDown(event) {
   const target = event.target;
   if (!(target instanceof HTMLElement)) return;
 
-  if (event.key === 'Escape' && target.matches('[data-role="new-question-input"]')) {
-    target.blur();
-    return;
+  if (event.key === 'Escape') {
+    if (state.defining.keywordId) hideDefinitionPopover();
+    if (target.matches('[data-role="new-question-input"], [data-role="new-branch-question-input"], [data-role="new-branch-input"], [data-role="branch-text"]')) {
+      target.blur();
+      return;
+    }
   }
   if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
 
-  if (target.matches('[data-role="new-question-input"]')) {
+  if (target.matches('[data-role="new-question-input"], [data-role="new-branch-question-input"]')) {
     event.preventDefault();
     target.closest('form')?.requestSubmit();
+    return;
+  }
+  if (target.matches('[data-role="new-branch-input"]')) {
+    event.preventDefault();
+    target.closest('form')?.requestSubmit();
+    return;
+  }
+  if (target.matches('[data-role="branch-text"]')) {
+    event.preventDefault();
+    target.blur();
     return;
   }
   if (target.matches('[data-role="new-keyword-input"]')) {
@@ -2418,6 +3469,30 @@ function bindStaticEvents() {
   app.addEventListener('dragleave', handleDragLeave);
   app.addEventListener('drop', handleDrop);
   app.addEventListener('dragend', finishDrag);
+  app.addEventListener('mouseover', handleDefinitionHoverStart);
+  app.addEventListener('mouseout', handleDefinitionHoverOut);
+  app.addEventListener('contextmenu', handleKeywordContextMenu);
+  app.addEventListener('click', (event) => {
+    if (event.target instanceof Element && event.target.closest?.('[data-board]')) dismissLegend();
+  });
+  app.addEventListener('focusin', (event) => {
+    if (!(event.target instanceof Element)) return;
+    if (!event.target.closest?.('[data-board]')) return;
+    if (!event.target.matches('input, textarea, [contenteditable="true"]')) return;
+    // Defer so hiding the guide never shifts the target between mousedown and click.
+    setTimeout(dismissLegend, 0);
+  });
+  document.addEventListener('pointerdown', handleDocumentPointerDown);
+  window.addEventListener('resize', () => {
+    if (state.defining.keywordId) positionDefinitionPopover();
+  });
+  window.addEventListener(
+    'scroll',
+    () => {
+      if (state.defining.keywordId) hideDefinitionPopover();
+    },
+    true,
+  );
 
   settingsDialog.addEventListener('click', (event) => {
     if (event.target === settingsDialog) settingsDialog.close('cancel');
@@ -2462,15 +3537,19 @@ function bindStaticEvents() {
 
 async function init() {
   bindStaticEvents();
-  const [rawSettings, rawSession, rawDraft, rawRequest] = await Promise.all([
+  const [rawSettings, rawSession, rawDraft, rawRequest, rawSaved] = await Promise.all([
     loadValue(STORAGE_KEYS.settings, null),
     loadValue(STORAGE_KEYS.session, null),
     loadValue(STORAGE_KEYS.draftSubject, ''),
     loadValue(STORAGE_KEYS.startRequest, null),
+    loadValue(STORAGE_KEYS.savedSessions, []),
   ]);
   state.settings = sanitizeSettings(rawSettings);
   applyDocumentLanguage();
   state.draftSubject = typeof rawDraft === 'string' ? rawDraft : '';
+  state.savedSessions = Array.isArray(rawSaved)
+    ? rawSaved.filter((item) => restoreSession(item, Date.now())).slice(0, 3)
+    : [];
 
   const request = isValidStartRequest(rawRequest) ? rawRequest : null;
   if (rawRequest && !request) await removeValue(STORAGE_KEYS.startRequest);

@@ -3,6 +3,7 @@ export const APP_NAME = 'Blindmap Helper';
 export const STORAGE_KEYS = {
   settings: 'blindmap.settings.v1',
   session: 'blindmap.session.v1',
+  savedSessions: 'blindmap.saved-sessions.v1',
   draftSubject: 'blindmap.draft-subject.v1',
   startRequest: 'blindmap.start-request.v1',
 };

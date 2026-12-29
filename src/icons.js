@@ -18,6 +18,10 @@ const PATHS = {
   move: '<path d="M12 3v18M3 12h18M9 6l3-3 3 3M9 18l3 3 3-3M6 9l-3 3 3 3M18 9l3 3-3 3"/>',
   trash: '<path d="M4.5 7h15M9.5 7V4.8h5V7M7 7l.8 12.2h8.4L17 7M10.2 10.5v5.2M13.8 10.5v5.2"/>',
   book: '<path d="M4.5 5.5A2 2 0 0 1 6.5 3.5H19v14.2H6.5a2 2 0 0 0-2 2V5.5ZM4.5 19.7a2 2 0 0 0 2 1.8H19"/><path d="M8.5 7.5h6M8.5 11h4"/>',
+  branch: '<circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="9" r="2"/><path d="M6 7v10M8 16h3a5 5 0 0 0 5-5v-.2"/>',
+  info: '<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5"/><circle cx="12" cy="7.8" r="1" fill="currentColor" stroke="none"/>',
+  pencil: '<path d="M4.5 19.5 5.5 15 15.5 5a2 2 0 0 1 3.5 3.5L9 18.5 4.5 19.5ZM14 6.5l3.5 3.5"/>',
+  arrowDown: '<path d="M12 4v15M6 13l6 6 6-6"/>',
 };
 
 export function icon(name, { size = 18, className = '' } = {}) {

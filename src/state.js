@@ -10,6 +10,7 @@ import { createTimer, expireTimer, restoreTimer } from './timer.js';
 import { uid, clamp, normalizeWhitespace } from './utils.js';
 
 const INBOX_ID = 'inbox';
+export const MAX_SAVED_SESSIONS = 3;
 const VALID_STAGES = new Set(Object.values(STAGES));
 const VALID_ERROR_KINDS = new Set(Object.values(ERROR_KINDS));
 
@@ -30,7 +31,7 @@ export function createSession({ subject, settings = DEFAULT_SETTINGS, keywords, 
     const key = text.toLowerCase();
     if (Object.values(keywordMap).some((keyword) => keyword.text.toLowerCase() === key)) continue;
     const id = idFactory('kw');
-    keywordMap[id] = { id, text, questions: [], custom: false };
+    keywordMap[id] = { id, text, questions: [], custom: false, branches: [], definition: '', definitionLang: '' };
     keywordIds.push(id);
   }
   config.keywordCount = keywordIds.length;
@@ -42,7 +43,7 @@ export function createSession({ subject, settings = DEFAULT_SETTINGS, keywords, 
     stage: STAGES.studying,
     config,
     keywords: keywordMap,
-    columns: [{ id: INBOX_ID, title: 'Keywords', isInbox: true, keywordIds }],
+    columns: [{ id: INBOX_ID, title: 'Keywords', isInbox: true, parentId: null, keywordIds, questions: [] }],
     studyTimer: createTimer(config.studyMinutes * 60_000, now),
     studyEndedAt: null,
     test: null,
@@ -67,10 +68,56 @@ export function getColumn(session, columnId) {
 export function getInbox(session) {
   let inbox = getColumn(session, INBOX_ID);
   if (!inbox) {
-    inbox = { id: INBOX_ID, title: 'Keywords', isInbox: true, keywordIds: [] };
+    inbox = { id: INBOX_ID, title: 'Keywords', isInbox: true, parentId: null, keywordIds: [], questions: [] };
     session.columns.unshift(inbox);
   }
   return inbox;
+}
+
+/** Child chunks (non-inbox) of a parent chunk, or root-level chunks when parentId is null. */
+export function getChildColumns(session, parentId = null) {
+  const parent = parentId ?? null;
+  return (session?.columns ?? []).filter((column) => !column.isInbox && (column.parentId ?? null) === parent);
+}
+
+/** True when chunkId is ancestorId itself or nested anywhere beneath ancestorId. */
+export function isChunkDescendant(session, chunkId, ancestorId) {
+  if (!chunkId || !ancestorId) return false;
+  let current = getColumn(session, chunkId);
+  const seen = new Set();
+  while (current && !seen.has(current.id)) {
+    if (current.id === ancestorId) return true;
+    seen.add(current.id);
+    current = current.parentId ? getColumn(session, current.parentId) : null;
+  }
+  return false;
+}
+
+/** Whether a chunk can be nested under parentId (null means top level). */
+export function canNestChunk(session, chunkId, parentId = null) {
+  const chunk = getColumn(session, chunkId);
+  if (!chunk || chunk.isInbox) return false;
+  const nextParent = parentId ?? null;
+  if (!nextParent) return true;
+  if (nextParent === chunkId) return false;
+  const parent = getColumn(session, nextParent);
+  if (!parent || parent.isInbox) return false;
+  return !isChunkDescendant(session, nextParent, chunkId);
+}
+
+export function getChunkDepth(session, chunkId) {
+  let column = getColumn(session, chunkId);
+  if (!column || column.isInbox) return 0;
+  let depth = 0;
+  const seen = new Set();
+  while (column?.parentId && !seen.has(column.id)) {
+    seen.add(column.id);
+    const parent = getColumn(session, column.parentId);
+    if (!parent || parent.isInbox) break;
+    depth += 1;
+    column = parent;
+  }
+  return depth;
 }
 
 export function getKeywordLocation(session, keywordId) {
@@ -96,7 +143,18 @@ export function getAllQuestions(session) {
   const questions = [];
   for (const entry of getKeywordEntries(session)) {
     for (const question of entry.keyword.questions) {
-      questions.push({ ...question, keywordId: entry.keyword.id, keywordText: entry.keyword.text, columnId: entry.column.id });
+      questions.push({ ...question, keywordId: entry.keyword.id, keywordText: entry.keyword.text, columnId: entry.column.id, ownerType: 'keyword' });
+    }
+    for (const branch of entry.keyword.branches ?? []) {
+      for (const question of branch.questions ?? []) {
+        questions.push({ ...question, keywordId: entry.keyword.id, branchId: branch.id, keywordText: `${entry.keyword.text} › ${branch.text}`, columnId: entry.column.id, ownerType: 'branch' });
+      }
+    }
+  }
+  for (const column of session?.columns ?? []) {
+    if (column.isInbox) continue;
+    for (const question of column.questions ?? []) {
+      questions.push({ ...question, keywordId: column.id, keywordText: column.title, columnId: column.id, ownerType: 'chunk' });
     }
   }
   return questions;
@@ -107,10 +165,17 @@ export function getStats(session) {
   let questionCount = 0;
   let answeredCount = 0;
   for (const { keyword } of keywords) {
-    questionCount += keyword.questions.length;
-    answeredCount += keyword.questions.filter((question) => question.status === 'green').length;
+    const branchQuestions = (keyword.branches ?? []).flatMap((branch) => branch.questions ?? []);
+    const all = [...keyword.questions, ...branchQuestions];
+    questionCount += all.length;
+    answeredCount += all.filter((question) => question.status === 'green').length;
   }
   const chunks = (session?.columns ?? []).filter((column) => !column.isInbox);
+  for (const column of chunks) {
+    const questions = column.questions ?? [];
+    questionCount += questions.length;
+    answeredCount += questions.filter((question) => question.status === 'green').length;
+  }
   return {
     keywordCount: keywords.length,
     questionCount,
@@ -131,10 +196,31 @@ export function addKeyword(session, rawText, idFactory = uid) {
   const duplicate = Object.values(session.keywords).find((keyword) => keyword.text.toLowerCase() === text.toLowerCase());
   if (duplicate) return { keyword: null, reason: 'duplicate' };
   const id = idFactory('kw');
-  const keyword = { id, text, questions: [], custom: true };
+  const keyword = { id, text, questions: [], custom: true, branches: [], definition: '', definitionLang: '' };
   session.keywords[id] = keyword;
   getInbox(session).keywordIds.push(id);
   return { keyword, reason: null };
+}
+
+export function renameKeyword(session, keywordId, rawText) {
+  const keyword = session.keywords?.[keywordId];
+  const text = normalizeWhitespace(rawText).slice(0, 80);
+  if (!keyword || !text) return false;
+  const duplicate = Object.values(session.keywords).find(
+    (item) => item.id !== keywordId && item.text.toLowerCase() === text.toLowerCase(),
+  );
+  if (duplicate) return false;
+  keyword.text = text;
+  return true;
+}
+
+export function removeKeyword(session, keywordId) {
+  if (!session?.keywords?.[keywordId]) return false;
+  delete session.keywords[keywordId];
+  for (const column of session.columns ?? []) {
+    column.keywordIds = column.keywordIds.filter((id) => id !== keywordId);
+  }
+  return true;
 }
 
 /** Move a keyword to a column, optionally before another keyword. */
@@ -171,16 +257,278 @@ export function nextChunkTitle(session) {
   return `Chunk ${index}`;
 }
 
-export function createChunk(session, { title = '', keywordId = null, idFactory = uid } = {}) {
+export function createChunk(session, { title = '', keywordId = null, parentId = null, questions = [], idFactory = uid } = {}) {
+  let safeParent = null;
+  if (parentId) {
+    const parent = getColumn(session, parentId);
+    if (parent && !parent.isInbox && parent.id !== keywordId) safeParent = parent.id;
+  }
   const chunk = {
     id: idFactory('chunk'),
     title: normalizeWhitespace(title).slice(0, 60) || nextChunkTitle(session),
     isInbox: false,
+    parentId: safeParent,
     keywordIds: [],
+    questions: Array.isArray(questions) ? questions.map((question) => ({ ...question })) : [],
   };
   session.columns.push(chunk);
   if (keywordId) moveKeyword(session, keywordId, chunk.id);
   return chunk;
+}
+
+/** Nest, un-nest, or reorder a chunk. Rejects cycles and inbox targets. */
+export function moveChunk(session, chunkId, parentId = null, beforeChunkId = null) {
+  const column = getColumn(session, chunkId);
+  if (!column || column.isInbox) return false;
+  const nextParent = parentId ?? null;
+  if (!canNestChunk(session, chunkId, nextParent)) return false;
+  const previousParent = column.parentId ?? null;
+  const previousIndex = session.columns.indexOf(column);
+  column.parentId = nextParent;
+  session.columns.splice(previousIndex, 1);
+  let insertAt = session.columns.length;
+  if (beforeChunkId && beforeChunkId !== chunkId) {
+    const beforeIndex = session.columns.findIndex((item) => item.id === beforeChunkId);
+    if (beforeIndex !== -1 && (session.columns[beforeIndex].parentId ?? null) === nextParent) insertAt = beforeIndex;
+  }
+  session.columns.splice(insertAt, 0, column);
+  return previousParent !== nextParent || previousIndex !== insertAt;
+}
+
+/**
+ * Turn a keyword (usually one with user branches) into a real chunk in place.
+ * Branches become keyword cards inside the chunk, and the keyword's existing
+ * questions move onto the chunk so no notes are lost.
+ */
+export function promoteKeywordToChunk(session, keywordId, parentId = null, idFactory = uid) {
+  const keyword = session.keywords?.[keywordId];
+  const from = getKeywordLocation(session, keywordId);
+  if (!keyword || !from) return null;
+  let safeParent = null;
+  if (parentId) {
+    const parent = getColumn(session, parentId);
+    if (parent && !parent.isInbox) safeParent = parent.id;
+  }
+  const title = normalizeWhitespace(keyword.text).slice(0, 60) || nextChunkTitle(session);
+  const chunk = {
+    id: idFactory('chunk'),
+    title,
+    isInbox: false,
+    parentId: safeParent,
+    keywordIds: [],
+    questions: Array.isArray(keyword.questions) ? keyword.questions.map((question) => ({ ...question })) : [],
+  };
+  const seen = new Set();
+  for (const branch of keyword.branches ?? []) {
+    const text = normalizeWhitespace(branch?.text).slice(0, 80);
+    if (!text) continue;
+    const key = text.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const id = idFactory('kw');
+    session.keywords[id] = {
+      id,
+      text,
+      questions: Array.isArray(branch.questions) ? branch.questions.map((question) => ({ ...question })) : [],
+      custom: true,
+      branches: [],
+      definition: '',
+      definitionLang: '',
+    };
+    chunk.keywordIds.push(id);
+  }
+  session.columns.push(chunk);
+  const index = from.keywordIds.indexOf(keywordId);
+  if (index !== -1) from.keywordIds.splice(index, 1);
+  delete session.keywords[keywordId];
+  return chunk;
+}
+
+export function addBranch(session, keywordId, rawText, idFactory = uid) {
+  const keyword = session.keywords?.[keywordId];
+  const text = normalizeWhitespace(rawText).slice(0, 120);
+  if (!keyword || !text) return null;
+  if (!Array.isArray(keyword.branches)) keyword.branches = [];
+  const key = text.toLowerCase();
+  if (keyword.branches.some((branch) => branch.text.toLowerCase() === key)) return null;
+  const branch = { id: idFactory('br'), text, status: 'red', questions: [] };
+  keyword.branches.push(branch);
+  return branch;
+}
+
+export function updateBranch(session, keywordId, branchId, rawText) {
+  const branch = session.keywords?.[keywordId]?.branches?.find((item) => item.id === branchId);
+  const text = normalizeWhitespace(rawText).slice(0, 120);
+  if (!branch || !text) return false;
+  if (branch.text !== text) branch.status = 'red';
+  branch.text = text;
+  return true;
+}
+
+export function toggleBranch(session, keywordId, branchId) {
+  const branch = session.keywords?.[keywordId]?.branches?.find((item) => item.id === branchId);
+  if (!branch) return null;
+  branch.status = branch.status === 'green' ? 'red' : 'green';
+  return branch;
+}
+
+export function removeBranch(session, keywordId, branchId) {
+  const keyword = session.keywords?.[keywordId];
+  if (!keyword || !Array.isArray(keyword.branches)) return false;
+  const index = keyword.branches.findIndex((branch) => branch.id === branchId);
+  if (index === -1) return false;
+  keyword.branches.splice(index, 1);
+  return true;
+}
+
+function findBranch(session, keywordId, branchId) {
+  return session.keywords?.[keywordId]?.branches?.find((branch) => branch.id === branchId) ?? null;
+}
+
+export function addBranchQuestion(session, keywordId, branchId, rawText, idFactory = uid) {
+  const branch = findBranch(session, keywordId, branchId);
+  const text = String(rawText ?? '').trim();
+  if (!branch || !text) return null;
+  if (!Array.isArray(branch.questions)) branch.questions = [];
+  const question = { id: idFactory('q'), text, status: 'red' };
+  branch.questions.push(question);
+  return question;
+}
+
+export function updateBranchQuestion(session, keywordId, branchId, questionId, rawText) {
+  const question = findBranch(session, keywordId, branchId)?.questions?.find((item) => item.id === questionId);
+  if (!question) return false;
+  const text = String(rawText ?? '');
+  if (question.text !== text) question.status = 'red';
+  question.text = text;
+  return true;
+}
+
+export function toggleBranchQuestion(session, keywordId, branchId, questionId) {
+  const question = findBranch(session, keywordId, branchId)?.questions?.find((item) => item.id === questionId);
+  if (!question || !question.text.trim()) return null;
+  question.status = question.status === 'green' ? 'red' : 'green';
+  return question;
+}
+
+export function removeBranchQuestion(session, keywordId, branchId, questionId) {
+  const branch = findBranch(session, keywordId, branchId);
+  if (!branch || !Array.isArray(branch.questions)) return false;
+  const index = branch.questions.findIndex((item) => item.id === questionId);
+  if (index === -1) return false;
+  branch.questions.splice(index, 1);
+  return true;
+}
+
+/** Take a branch out of its keyword and place it in the Keywords list as a card. */
+export function promoteBranchToKeyword(session, keywordId, branchId, idFactory = uid) {
+  const keyword = session.keywords?.[keywordId];
+  const branch = findBranch(session, keywordId, branchId);
+  if (!keyword || !branch) return null;
+  const text = normalizeWhitespace(branch.text).slice(0, 80);
+  if (!text) return null;
+  const duplicate = Object.values(session.keywords).find((item) => item.text.toLowerCase() === text.toLowerCase());
+  if (duplicate) return null;
+  const id = idFactory('kw');
+  const created = {
+    id,
+    text,
+    questions: Array.isArray(branch.questions) ? branch.questions.map((question) => ({ ...question })) : [],
+    custom: true,
+    branches: [],
+    definition: '',
+    definitionLang: '',
+  };
+  session.keywords[id] = created;
+  getInbox(session).keywordIds.push(id);
+  keyword.branches = keyword.branches.filter((item) => item.id !== branchId);
+  return created;
+}
+
+/** Put an existing keyword card under another keyword as a branch. */
+export function moveKeywordToBranch(session, keywordId, targetKeywordId, idFactory = uid) {
+  if (keywordId === targetKeywordId) return null;
+  const source = session.keywords?.[keywordId];
+  const target = session.keywords?.[targetKeywordId];
+  const from = getKeywordLocation(session, keywordId);
+  if (!source || !target || !from) return null;
+  if ((source.branches?.length ?? 0) > 0) return null;
+  const text = normalizeWhitespace(source.text).slice(0, 120);
+  if (!text) return null;
+  if (!Array.isArray(target.branches)) target.branches = [];
+  if (target.branches.some((branch) => branch.text.toLowerCase() === text.toLowerCase())) return null;
+  const branch = {
+    id: idFactory('br'),
+    text,
+    status: 'red',
+    questions: Array.isArray(source.questions) ? source.questions.map((question) => ({ ...question })) : [],
+  };
+  target.branches.push(branch);
+  from.keywordIds = from.keywordIds.filter((id) => id !== keywordId);
+  delete session.keywords[keywordId];
+  return branch;
+}
+
+/** Turn a chunk into a keyword card; its keywords become branches with their questions. */
+export function demoteChunkToKeyword(session, chunkId, idFactory = uid) {
+  const column = getColumn(session, chunkId);
+  if (!column || column.isInbox) return null;
+  const title = normalizeWhitespace(column.title).slice(0, 80) || 'Chunk';
+  const parentId = column.parentId ?? null;
+  for (const item of session.columns) {
+    if (item.parentId === column.id) item.parentId = parentId;
+  }
+  const branches = [];
+  for (const childKeywordId of column.keywordIds) {
+    const child = session.keywords?.[childKeywordId];
+    if (!child) continue;
+    const text = normalizeWhitespace(child.text).slice(0, 120);
+    if (!text) continue;
+    branches.push({
+      id: idFactory('br'),
+      text,
+      status: 'red',
+      questions: Array.isArray(child.questions) ? child.questions.map((question) => ({ ...question })) : [],
+    });
+    delete session.keywords[childKeywordId];
+  }
+  const id = idFactory('kw');
+  const keyword = {
+    id,
+    text: title,
+    questions: Array.isArray(column.questions) ? column.questions.map((question) => ({ ...question })) : [],
+    custom: true,
+    branches,
+    definition: '',
+    definitionLang: '',
+  };
+  session.keywords[id] = keyword;
+  getInbox(session).keywordIds.push(id);
+  session.columns = session.columns.filter((item) => item.id !== chunkId);
+  return keyword;
+}
+
+/* -------------------------------------------------------------------------- */
+/*                            Saved sessions (max 3)                          */
+/* -------------------------------------------------------------------------- */
+
+export function addSavedSession(list, session, now = Date.now(), limit = MAX_SAVED_SESSIONS) {
+  const existing = Array.isArray(list) ? list.filter((item) => item && item.id !== session.id) : [];
+  const snapshot = { ...JSON.parse(JSON.stringify(session)), savedAt: now };
+  return [snapshot, ...existing].slice(0, Math.max(1, limit));
+}
+
+export function removeSavedSession(list, sessionId) {
+  return Array.isArray(list) ? list.filter((item) => item && item.id !== sessionId) : [];
+}
+
+export function setKeywordDefinition(session, keywordId, rawDefinition, language = 'en') {
+  const keyword = session.keywords?.[keywordId];
+  const definition = normalizeWhitespace(rawDefinition).slice(0, 800);
+  if (!keyword || !definition) return false;
+  keyword.definition = definition;
+  keyword.definitionLang = String(language ?? 'en');
+  return true;
 }
 
 export function renameChunk(session, chunkId, rawTitle) {
@@ -204,6 +552,23 @@ export function dissolveChunk(session, chunkId) {
   for (const keywordId of column.keywordIds) {
     if (!inbox.keywordIds.includes(keywordId)) inbox.keywordIds.push(keywordId);
   }
+  // Child chunks stay on the board, lifted to the dissolved chunk's parent.
+  const parentId = column.parentId ?? null;
+  for (const item of session.columns) {
+    if (item.parentId === column.id) item.parentId = parentId;
+  }
+  // Preserve any questions that lived directly on the chunk.
+  if (Array.isArray(column.questions) && column.questions.length > 0) {
+    const title = normalizeWhitespace(column.title).slice(0, 80) || 'Chunk notes';
+    const existing = Object.values(session.keywords).find((keyword) => keyword.text.toLowerCase() === title.toLowerCase());
+    if (existing) {
+      existing.questions.push(...column.questions);
+    } else {
+      const id = uid('kw');
+      session.keywords[id] = { id, text: title, custom: true, questions: column.questions, branches: [], definition: '', definitionLang: '' };
+      inbox.keywordIds.push(id);
+    }
+  }
   session.columns = session.columns.filter((item) => item.id !== chunkId);
   return true;
 }
@@ -212,35 +577,43 @@ export function dissolveChunk(session, chunkId) {
 /*                             Question operations                            */
 /* -------------------------------------------------------------------------- */
 
-export function addQuestion(session, keywordId, rawText, idFactory = uid) {
-  const keyword = session.keywords[keywordId];
+function getQuestionOwner(session, ownerId) {
+  if (session?.keywords?.[ownerId]) return session.keywords[ownerId];
+  return getColumn(session, ownerId);
+}
+
+export function addQuestion(session, ownerId, rawText, idFactory = uid) {
+  const owner = getQuestionOwner(session, ownerId);
   const text = String(rawText ?? '').trim();
-  if (!keyword || !text) return null;
+  if (!owner || !text) return null;
+  if (!Array.isArray(owner.questions)) owner.questions = [];
   const question = { id: idFactory('q'), text, status: 'red' };
-  keyword.questions.push(question);
+  owner.questions.push(question);
   return question;
 }
 
-export function updateQuestion(session, keywordId, questionId, rawText) {
-  const question = session.keywords[keywordId]?.questions.find((item) => item.id === questionId);
+export function updateQuestion(session, ownerId, questionId, rawText) {
+  const question = getQuestionOwner(session, ownerId)?.questions?.find((item) => item.id === questionId);
   if (!question) return false;
-  question.text = String(rawText ?? '');
+  const text = String(rawText ?? '');
+  if (question.text !== text) question.status = 'red';
+  question.text = text;
   return true;
 }
 
-export function toggleQuestion(session, keywordId, questionId) {
-  const question = session.keywords[keywordId]?.questions.find((item) => item.id === questionId);
+export function toggleQuestion(session, ownerId, questionId) {
+  const question = getQuestionOwner(session, ownerId)?.questions?.find((item) => item.id === questionId);
   if (!question || !question.text.trim()) return null;
   question.status = question.status === 'green' ? 'red' : 'green';
   return question;
 }
 
-export function removeQuestion(session, keywordId, questionId) {
-  const keyword = session.keywords[keywordId];
-  if (!keyword) return false;
-  const index = keyword.questions.findIndex((item) => item.id === questionId);
+export function removeQuestion(session, ownerId, questionId) {
+  const owner = getQuestionOwner(session, ownerId);
+  if (!owner || !Array.isArray(owner.questions)) return false;
+  const index = owner.questions.findIndex((item) => item.id === questionId);
   if (index === -1) return false;
-  keyword.questions.splice(index, 1);
+  owner.questions.splice(index, 1);
   return true;
 }
 
@@ -299,6 +672,28 @@ export function clearSessionError(session) {
 
 function isFiniteTimestamp(value) {
   return Number.isFinite(Number(value)) ? Number(value) : null;
+}
+
+function sanitizeBranches(rawBranches) {
+  if (!Array.isArray(rawBranches)) return [];
+  const seen = new Set();
+  const branches = [];
+  for (const raw of rawBranches) {
+    if (!raw || typeof raw !== 'object') continue;
+    const text = normalizeWhitespace(raw.text).slice(0, 120);
+    if (!text) continue;
+    const key = text.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    branches.push({
+      id: typeof raw.id === 'string' && raw.id ? raw.id : uid('br'),
+      text,
+      status: raw.status === 'green' ? 'green' : 'red',
+      questions: sanitizeQuestions(raw.questions),
+    });
+    if (branches.length >= 40) break;
+  }
+  return branches;
 }
 
 function sanitizeQuestions(rawQuestions) {
@@ -381,6 +776,9 @@ export function restoreSession(raw, now = Date.now()) {
       text,
       custom: Boolean(value.custom),
       questions: sanitizeQuestions(value.questions),
+      branches: sanitizeBranches(value.branches),
+      definition: typeof value.definition === 'string' ? value.definition.trim().slice(0, 800) : '',
+      definitionLang: typeof value.definitionLang === 'string' ? value.definitionLang : '',
     };
   }
   const keywordIds = Object.keys(keywords);
@@ -398,7 +796,7 @@ export function restoreSession(raw, now = Date.now()) {
     }
   };
   if (rawInbox && Array.isArray(rawInbox.keywordIds)) rawInbox.keywordIds.forEach(addToInbox);
-  columns.push({ id: INBOX_ID, title: 'Keywords', isInbox: true, keywordIds: inboxKeywordIds });
+  columns.push({ id: INBOX_ID, title: 'Keywords', isInbox: true, parentId: null, keywordIds: inboxKeywordIds, questions: [] });
 
   const seenColumnIds = new Set([INBOX_ID]);
   for (const rawColumn of rawColumns) {
@@ -408,7 +806,9 @@ export function restoreSession(raw, now = Date.now()) {
       id: String(rawColumn.id),
       title: normalizeWhitespace(rawColumn.title).slice(0, 60) || 'Untitled chunk',
       isInbox: false,
+      parentId: typeof rawColumn.parentId === 'string' && rawColumn.parentId && rawColumn.parentId !== INBOX_ID ? rawColumn.parentId : null,
       keywordIds: [],
+      questions: sanitizeQuestions(rawColumn.questions),
     };
     seenColumnIds.add(column.id);
     if (Array.isArray(rawColumn.keywordIds)) {
@@ -422,6 +822,29 @@ export function restoreSession(raw, now = Date.now()) {
     columns.push(column);
   }
   for (const keywordId of keywordIds) addToInbox(keywordId);
+
+  // Repair chunk nesting: drop missing/self parents and break cycles.
+  const columnById = new Map(columns.map((column) => [column.id, column]));
+  for (const column of columns) {
+    if (column.isInbox) continue;
+    if (!column.parentId || column.parentId === column.id || !columnById.has(column.parentId) || columnById.get(column.parentId).isInbox) {
+      column.parentId = null;
+      continue;
+    }
+    const seen = new Set([column.id]);
+    let parentId = column.parentId;
+    let cycle = false;
+    while (parentId) {
+      if (seen.has(parentId)) {
+        cycle = true;
+        break;
+      }
+      seen.add(parentId);
+      const parent = columnById.get(parentId);
+      parentId = parent && !parent.isInbox ? parent.parentId ?? null : null;
+    }
+    if (cycle) column.parentId = null;
+  }
 
   const rawConfig = raw.config && typeof raw.config === 'object' ? raw.config : {};
   const config = {
