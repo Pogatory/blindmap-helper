@@ -1,0 +1,23 @@
+node_modules/
+.DS_Store
+Thumbs.db
+
+# Local reference material and scratch files
+MEGA.pdf
+*.log
+.tmp*
+.yt*
+.js/
+.pc.cookies
+.pickscribe*
+.pickscribe_api.html
+.transcript.json
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/
+
+# Keep local secrets out of git
+.env
+.env.*
+*.pem

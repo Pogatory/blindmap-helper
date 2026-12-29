@@ -1,0 +1,22 @@
+{
+  "name": "blindmap-helper",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "A Chrome extension for timed blindmap study sessions powered by OpenRouter.",
+  "scripts": {
+    "test": "node --test tests/*.test.js",
+    "test:e2e": "playwright test"
+  },
+  "keywords": [
+    "chrome-extension",
+    "study",
+    "blindmap",
+    "active-recall",
+    "openrouter"
+  ],
+  "license": "MIT",
+  "devDependencies": {
+    "@playwright/test": "^1.66.1"
+  }
+}
