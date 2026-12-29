@@ -30,6 +30,24 @@ const KEYWORDS = [
   'Photorespiration',
 ];
 
+const FRENCH_KEYWORDS = [
+  'Chlorophylle',
+  'Réactions photochimiques',
+  'Cycle de Calvin',
+  'Rubisco',
+  'Membrane thylakoïdale',
+  'Stroma',
+  'Photolyse',
+  'ATP synthase',
+  'NADPH',
+  'Fixation du carbone',
+  'Photosystèmes I et II',
+  'Pigments accessoires',
+  'Stomates',
+  'Facteurs limitants',
+  'Photorespiration',
+];
+
 const TEST = {
   shortAnswer: [
     {
@@ -195,8 +213,11 @@ function richTestResponse() {
   return JSON.stringify(TEST);
 }
 
-function responseFor(system) {
-  if (system.includes('session designer')) return JSON.stringify({ keywords: KEYWORDS });
+function responseFor(system, user = '') {
+  if (system.includes('session designer')) {
+    const french = /Write every keyword in French/i.test(user);
+    return JSON.stringify({ keywords: french ? FRENCH_KEYWORDS : KEYWORDS });
+  }
   if (system.includes('writing a short retrieval test')) return richTestResponse();
   return JSON.stringify(GRADING);
 }
@@ -213,10 +234,25 @@ async function newApp(viewport) {
   await context.route('https://openrouter.ai/**', async (route) => {
     const request = route.request();
     if (request.url().includes('/api/v1/key')) {
-      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ data: { label: 'Demo key', usage: 0.12, limit: 10 } }) });
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          data: {
+            label: 'Study key',
+            usage: 0.42,
+            usage_daily: 0.05,
+            usage_weekly: 0.12,
+            usage_monthly: 0.42,
+            limit: 10,
+            limit_remaining: 9.58,
+            is_free_tier: false,
+          },
+        }),
+      });
     }
     const body = request.postDataJSON();
-    const content = responseFor(body.messages[0].content);
+    const content = responseFor(body.messages[0].content, body.messages[1]?.content ?? '');
     await new Promise((resolve) => setTimeout(resolve, 260));
     return route.fulfill({
       status: 200,
@@ -234,20 +270,24 @@ async function newApp(viewport) {
   const page = await context.newPage();
   await page.goto(`chrome-extension://${extensionId}/app.html`);
   await page.waitForSelector('#start-form');
-  return { context, page, userDataDir };
+  return { context, page, userDataDir, extensionId };
 }
 
 const card = (page, text) =>
   page.locator('.keyword-card').filter({ has: page.locator('.keyword-text', { hasText: new RegExp(`^${text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`) }) });
 
 async function addQuestion(page, keyword, text, { green = false } = {}) {
+  await page.waitForTimeout(30);
   const target = card(page, keyword);
   const input = target.locator('[data-role="new-question-input"]');
+  if (!(await input.isVisible())) await target.locator('.add-q-toggle').click();
+  await input.waitFor({ state: 'visible' });
   await input.fill(text);
   await input.press('Enter');
   if (green) {
     const questions = target.locator('.question');
     await questions.last().locator('.q-status').click();
+    await page.waitForTimeout(30);
   }
 }
 
@@ -264,19 +304,32 @@ async function moveToChunk(page, keyword, chunkTitle) {
   await card(page, keyword).locator('[data-role="drag-handle"]').click();
   await page.waitForSelector('#move-dialog[open]');
   await page.locator('#move-options .move-option').filter({ hasText: chunkTitle }).click();
-  await page.waitForSelector('#move-dialog:not([open])', { state: 'attached' }).catch(() => {});
-  await page.waitForTimeout(120);
+  await page.waitForTimeout(140);
 }
 
-async function buildStudy(page) {
-  await page.fill('#subject', 'Photosynthesis');
+async function resetStudyScroll(page) {
+  await page.evaluate(() => {
+    document.querySelectorAll('.column-cards').forEach((element) => {
+      element.scrollTop = 0;
+    });
+    document.querySelector('[data-board]')?.scrollTo({ left: 0 });
+    window.scrollTo(0, 0);
+  });
+  await page.waitForTimeout(150);
+}
+
+async function startStudy(page, { subject = 'Photosynthesis', language = null } = {}) {
+  await page.fill('#subject', subject);
   await page.locator('#start-form button[type="submit"]').click();
   await page.waitForSelector('#settings-dialog[open]');
+  if (language) await page.selectOption('#setting-language', language);
   await page.fill('#setting-api-key', MOCK_KEY);
   await page.locator('#settings-form button[type="submit"]').click();
   await page.waitForSelector('.keyword-card');
   await page.waitForTimeout(300);
+}
 
+async function populateStudy(page) {
   // Inquiry notes: red = open, green = answered and linked.
   await addQuestion(page, 'Chlorophyll', 'Why does chlorophyll appear green if it absorbs light for photosynthesis?', { green: true });
   await addQuestion(page, 'Chlorophyll', 'Which wavelengths do chlorophyll a and b absorb most strongly?');
@@ -309,67 +362,88 @@ async function buildStudy(page) {
   for (const keyword of ['Rubisco', 'Calvin cycle', 'NADPH', 'Stroma', 'Carbon fixation']) {
     await moveToChunk(page, keyword, 'Carbon fixation');
   }
-  await page.evaluate(() => {
-    document.querySelector('[data-board]')?.scrollTo({ left: 0 });
-    window.scrollTo(0, 0);
-  });
 }
 
-const shots = [
-  // ---------- Desktop: setup, study, test, results ----------
-  (async () => {
-    const { context, page, userDataDir } = await newApp({ width: 1440, height: 1000 });
-    await page.screenshot({ path: path.join(OUT, 'setup.png'), fullPage: true });
+async function capturePopup(context, extensionId, { settings = false } = {}) {
+  const popup = await context.newPage();
+  await popup.setViewportSize({ width: 392, height: 600 });
+  await popup.goto(`chrome-extension://${extensionId}/popup.html`);
+  await popup.waitForSelector('.popup-shell');
+  await popup.waitForTimeout(250);
+  if (settings) {
+    await popup.locator('[data-action="toggle-settings"]').click();
+    await popup.waitForSelector('#usage-panel .usage-amount', { timeout: 5000 }).catch(() => {});
+    await popup.waitForTimeout(250);
+    await popup.locator('.popup-shell').evaluate((element) => element.scrollTo(0, 0));
+  }
+  await popup.screenshot({ path: path.join(OUT, settings ? 'popup-settings.png' : 'popup.png') });
+  await popup.close();
+}
 
-    await buildStudy(page);
-    await page.waitForTimeout(3400); // let the "Settings saved" toast clear
-    await page.evaluate(() => {
-      document.querySelectorAll('.column-cards').forEach((element) => {
-        element.scrollTop = 0;
-      });
-      document.querySelector('[data-board]')?.scrollTo({ left: 0 });
-      window.scrollTo(0, 0);
-    });
-    await page.waitForTimeout(150);
-    await page.screenshot({ path: path.join(OUT, 'study.png') });
+// ---------- Desktop: setup, start, popup, active study, test, results ----------
+{
+  const { context, page, userDataDir, extensionId } = await newApp({ width: 1440, height: 1000 });
+  await page.screenshot({ path: path.join(OUT, 'setup.png'), fullPage: true });
 
-    await page.locator('.timer-actions [data-action="finish-study"]').click();
-    await page.waitForSelector('#confirm-dialog[open]');
-    await page.locator('#confirm-ok').click();
-    await page.waitForSelector('.exam-paper');
-    const areas = page.locator('.test-answer');
-    for (let index = 0; index < ANSWERS.length; index += 1) {
-      if (ANSWERS[index]) await areas.nth(index).fill(ANSWERS[index]);
-    }
-    await page.evaluate(() => window.scrollTo(0, 0));
-    await page.waitForTimeout(350);
-    await page.screenshot({ path: path.join(OUT, 'test.png') });
+  await startStudy(page, { subject: 'Photosynthesis' });
+  await page.waitForTimeout(3400); // let the "Settings saved" toast clear
+  await resetStudyScroll(page);
+  await page.screenshot({ path: path.join(OUT, 'study-start.png') });
 
-    await page.locator('.timer-actions [data-action="submit-test"]').click();
-    await page.waitForSelector('#confirm-dialog[open]');
-    await page.locator('#confirm-ok').click();
-    await page.waitForSelector('.results-page');
-    await page.evaluate(() => window.scrollTo(0, 0));
-    await page.waitForTimeout(400);
-    await page.screenshot({ path: path.join(OUT, 'results.png') });
-    await page.screenshot({ path: path.join(OUT, 'results-full.png'), fullPage: true });
+  await capturePopup(context, extensionId, { settings: false });
+  await capturePopup(context, extensionId, { settings: true });
 
-    await context.close();
-    fs.rmSync(userDataDir, { recursive: true, force: true });
-  })(),
-  // ---------- Mobile: study ----------
-  (async () => {
-    const { context, page, userDataDir } = await newApp({ width: 390, height: 844 });
-    await buildStudy(page);
-    await page.waitForTimeout(3400);
-    await page.evaluate(() => {
-      window.scrollTo(0, 0);
-    });
-    await page.screenshot({ path: path.join(OUT, 'mobile-study.png') });
-    await context.close();
-    fs.rmSync(userDataDir, { recursive: true, force: true });
-  })(),
-];
+  await populateStudy(page);
+  await resetStudyScroll(page);
+  await page.waitForTimeout(150);
+  await page.screenshot({ path: path.join(OUT, 'study.png') });
 
-await Promise.all(shots);
+  await page.locator('.timer-actions [data-action="finish-study"]').click();
+  await page.waitForSelector('#confirm-dialog[open]');
+  await page.locator('#confirm-ok').click();
+  await page.waitForSelector('.exam-paper');
+  const areas = page.locator('.test-answer');
+  for (let index = 0; index < ANSWERS.length; index += 1) {
+    if (ANSWERS[index]) await areas.nth(index).fill(ANSWERS[index]);
+  }
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.waitForTimeout(350);
+  await page.screenshot({ path: path.join(OUT, 'test.png') });
+
+  await page.locator('.timer-actions [data-action="submit-test"]').click();
+  await page.waitForSelector('#confirm-dialog[open]');
+  await page.locator('#confirm-ok').click();
+  await page.waitForSelector('.results-page');
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.waitForTimeout(400);
+  await page.screenshot({ path: path.join(OUT, 'results.png') });
+  await page.screenshot({ path: path.join(OUT, 'results-full.png'), fullPage: true });
+
+  await context.close();
+  fs.rmSync(userDataDir, { recursive: true, force: true });
+}
+
+// ---------- French: compact study start ----------
+{
+  const { context, page, userDataDir } = await newApp({ width: 1440, height: 1000 });
+  await startStudy(page, { subject: 'La photosynthèse', language: 'fr' });
+  await page.waitForTimeout(3400);
+  await resetStudyScroll(page);
+  await page.screenshot({ path: path.join(OUT, 'study-fr.png') });
+  await context.close();
+  fs.rmSync(userDataDir, { recursive: true, force: true });
+}
+
+// ---------- Mobile: active study ----------
+{
+  const { context, page, userDataDir } = await newApp({ width: 390, height: 844 });
+  await startStudy(page, { subject: 'Photosynthesis' });
+  await populateStudy(page);
+  await page.waitForTimeout(3400);
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.screenshot({ path: path.join(OUT, 'mobile-study.png') });
+  await context.close();
+  fs.rmSync(userDataDir, { recursive: true, force: true });
+}
+
 console.log('Screenshots written to', OUT);

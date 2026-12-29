@@ -52,3 +52,16 @@ test('buildReportMarkdown returns an empty string when there is no grading yet',
   session.grading = null;
   assert.equal(buildReportMarkdown(session), '');
 });
+
+test('buildReportMarkdown supports French output', () => {
+  const session = gradedSession();
+  const markdown = buildReportMarkdown(session, 'fr').replace(/\u00a0/g, ' ');
+  assert.match(markdown, /^# Rapport Blindmap Helper — Photosynthesis & Energy/m);
+  assert.match(markdown, /\*\*Score :\*\* 9 \/ 11 \(82 %\) — Très bien/);
+  assert.match(markdown, /## Retour global/);
+  assert.match(markdown, /### Points forts/);
+  assert.match(markdown, /### Q1 \(Réponse courte\) — 2 \/ 2 · Correct/);
+  assert.match(markdown, /\*\*Votre réponse :\*\*/);
+  assert.match(markdown, /\(aucune réponse donnée\)/);
+  assert.match(markdown, /Généré par Blindmap Helper/);
+});

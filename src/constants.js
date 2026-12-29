@@ -4,6 +4,7 @@ export const STORAGE_KEYS = {
   settings: 'blindmap.settings.v1',
   session: 'blindmap.session.v1',
   draftSubject: 'blindmap.draft-subject.v1',
+  startRequest: 'blindmap.start-request.v1',
 };
 
 export const ALARM_NAMES = {
@@ -16,9 +17,14 @@ export const NOTIFICATION_IDS = {
   test: 'blindmap-test-complete',
 };
 
+export const LANGUAGES = Object.freeze(['en', 'fr']);
+export const REASONING_EFFORTS = Object.freeze(['low', 'medium', 'high']);
+
 export const DEFAULT_SETTINGS = Object.freeze({
   apiKey: '',
-  model: 'openai/gpt-4o-mini',
+  model: '~deepseek/deepseek-flash-latest:floor',
+  reasoningEffort: 'low',
+  language: 'en',
   keywordCount: 15,
   studyMinutes: 30,
   testMinutes: 10,
@@ -27,11 +33,11 @@ export const DEFAULT_SETTINGS = Object.freeze({
 });
 
 export const SETTING_LIMITS = Object.freeze({
-  keywordCount: { min: 5, max: 30, label: 'Keywords' },
-  studyMinutes: { min: 1, max: 120, label: 'Study time' },
-  testMinutes: { min: 1, max: 60, label: 'Test time' },
-  shortCount: { min: 3, max: 8, label: 'Short-answer questions' },
-  longCount: { min: 1, max: 4, label: 'Long-answer questions' },
+  keywordCount: { min: 5, max: 30 },
+  studyMinutes: { min: 1, max: 120 },
+  testMinutes: { min: 1, max: 60 },
+  shortCount: { min: 3, max: 8 },
+  longCount: { min: 1, max: 4 },
 });
 
 export const SHORT_MARKS = 2;

@@ -1,10 +1,18 @@
 # Blindmap Helper
 
-**A Chrome extension that turns any subject into a timed blindmap study sprint: inquiry questions in red, answered questions in green, keywords you can chunk by moving, and an AI-written retrieval test with graded feedback.**
+**A Chrome extension that turns any subject into a timed blindmap study sprint: inquiry questions in red, answered questions in green, compact keyword cards you can chunk by moving, and an AI-written retrieval test with graded feedback.**
 
 Built around Justin Sung's **Traffic Light System (TLS)** and inspired by the timed, high-intensity training format in Ahmni's [High Intensity Mindmap Training](https://www.youtube.com/watch?v=Mgk0I6o5UG0). OpenRouter supplies the AI; **you bring your own API key**, and all session data stays in your browser.
 
-![Blindmap Helper study workspace](docs/screenshots/study.png)
+**New in v1.1**
+
+- **Popup launcher:** click the extension icon, type a subject, and start directly — no landing page required. The same popup holds all settings, your OpenRouter spend, and a resume button for the active session.
+- **English / Français:** choose the language in settings; both the interface and all AI output (keywords, test, feedback, report, notifications) switch language.
+- **Compact sprint board:** all 15 default keywords fit on screen together at 1366 × 768 and 1440 × 1000 with no scrolling. Fonts and spacing are tighter; the add-question input opens from a small `+` button on each card.
+- **Cheaper defaults:** `~deepseek/deepseek-flash-latest:floor` (DeepSeek Flash Latest, cheapest-provider `:floor` routing) with **low** reasoning effort. Reasoning effort is configurable (low / medium / high).
+- **Spend in settings:** a usage panel shows how much the current OpenRouter key has spent, with daily / weekly / monthly breakdowns and key limit / remaining where OpenRouter reports them.
+
+![Blindmap Helper compact study workspace](docs/screenshots/study-start.png)
 
 ## Contents
 
@@ -12,6 +20,8 @@ Built around Justin Sung's **Traffic Light System (TLS)** and inspired by the ti
 - [Features](#features)
 - [The method: how TLS and high-intensity training map to the app](#the-method)
 - [Install](#install)
+- [First run: straight from the extension icon](#first-run-straight-from-the-extension-icon)
+- [The popup and the full workspace](#the-popup-and-the-full-workspace)
 - [Set up OpenRouter](#set-up-openrouter)
 - [Using Blindmap Helper](#using-blindmap-helper)
 - [Settings reference](#settings-reference)
@@ -37,24 +47,40 @@ The queue, the red/green status, and the chunks are not decoration: they are inc
 
 ## Features
 
+### Launcher popup (extension icon)
+
+- **Start in one step.** Click the toolbar icon, type a subject, and press **Start sprint**. The workspace tab opens directly into keyword generation and then the study board — the HTML landing page is bypassed.
+- **Resume from the popup.** When a session already exists, the popup shows its subject, phase (`Study sprint`, `Paused`, `Retrieval test`, `Building test`, `Grading`, `Results ready`) and remaining time for running timers, with a **Resume session** / **Review results** button that focuses the existing workspace tab.
+- **Safe replacement.** Starting another subject while a session exists asks for confirmation before clearing the old session. The handoff works whether the workspace tab is already open (live storage event) or not (tab created by the popup).
+- **All settings in the popup.** Gear icon opens the same settings fields as the workspace: language, reasoning effort, API key + test, spend panel, model, timer and question defaults. The popup scrolls when the form is taller than Chrome's 600 px popup limit.
+- **HTML escape hatch.** The external-link icon (header) and **Open workspace (HTML)** footer link focus or open `app.html` at any time. The landing page also appears when opening the HTML directly, after **Study again**, or after **New subject** on the results screen.
+
 ### Study loop
 
 - **Subject → blindmap in one step.** Powered by OpenRouter; the model returns the most central keywords and the app **shuffles them client-side**, so the starting list is always unordered.
 - **Configurable keyword count.** Default **15**; set anywhere from 5 to 30.
-- **Editable notepad under every keyword.** Type an inquiry question and press `Enter`; it appears in **red**. Edit it inline at any time; empty questions are cleaned up on blur.
-- **Red → green with one click.** Once you can answer and condense a question, click its circle to turn it **green**. Click again to reopen it in red. Per-keyword progress (`1/2`) and session answer rate update live.
+- **Compact, scroll-free starting board.** Keyword cards collapse to a single tight row until they have questions. The add-question field is hidden behind a dashed `+` button on each card, so the default 15-keyword list fits entirely on screen at 1366 × 768 and 1440 × 1000. Each card expands only when you add questions; forms close automatically when left empty, keeping the board tight.
+- **Editable notepad under every keyword.** Click `+`, type an inquiry question and press `Enter`; it appears in **red**. Edit it inline at any time; empty existing questions are removed on blur.
+- **Red → green with one click.** Once you can answer and condense a question, click its circle to turn it **green**. Click again to reopen it in red. Per-keyword progress (`1/2`), session answer rate, and stats update live.
 - **Chunk anything with anything.** Create named chunks, drag keyword cards onto a chunk (or before another card to reorder), drag onto the dashed **New chunk** zone to create a chunk on the fly, or move cards without dragging (click/press the drag handle for a destination menu — useful on touch and with a keyboard).
 - **Chunks are editable.** Rename a chunk inline (red font); dissolve a chunk to send its keywords back to **Keywords** without losing any notes.
 - **Add your own keywords.** Missing a concept? Add it at the bottom of the inbox; custom keywords are shown in red.
-- **TLS field notes.** On wide screens, a compact coach rail shows the loop and your live answer-rate until you have built two chunks, then gets out of the way so more chunks fit on screen.
+- **TLS field notes.** On wide screens, a compact coach rail shows the loop and your live answer rate until you have built two chunks, then gets out of the way so more chunks fit on screen.
+
+### Language (English / Français)
+
+- **One setting, two languages.** Choose **English** or **Français** in Settings (workspace or popup). Selecting a language live-updates the settings form; saving switches the entire interface: landing, popup, study board, move and confirmation dialogs, test, results, report, notifications, validation messages, and error panels.
+- **AI output follows the language.** Keywords, test questions, key points, model answers, examiner feedback, strengths, gaps, next steps and TLS advice are requested in the selected language. The prompt keeps JSON keys and verdict values in English so parsing stays reliable.
+- **Localized numbers, dates and currency.** French uses French date formatting and comma decimals (`0,42 $`); English uses `$0.42`.
+- **Existing AI content is not retroactively translated.** If you switch language in the middle of a session, the interface changes immediately; already generated keywords/questions/feedback stay in their original language, while the next AI call (for example, test generation or grading) uses the new language.
 
 ### Timers that survive real study sessions
 
-- **Always-visible study timer.** Sticky top bar, a live browser-tab countdown, and a draining progress bar. Default **30 minutes**, configurable from 1 to 120.
+- **Always-visible study timer.** Sticky top bar, live browser-tab countdown, and a draining progress bar. Default **30 minutes**, configurable from 1 to 120.
 - **Pause / resume** with no time lost; timer state is recalculated from an absolute end timestamp, so it stays accurate across tab throttling, sleep, and reloads.
 - **Reload-safe.** Notes, chunks, timer, test, answers, and grading are saved locally as you work. Close the tab or reload mid-sprint, mid-test, or mid-grading and pick up where you left off.
 - **Finish early.** Ends the sprint and starts test generation after a confirmation that shows your question/chunk counts.
-- **Background completion notifications.** Chrome alarms are scheduled for the study and test timers, so you get a notification even if the tab is in the background or closed. Opening the app after expiry auto-advances the session.
+- **Background completion notifications.** Chrome alarms are scheduled for the study and test timers, so you get a localized notification even if the tab is in the background or closed. Opening/reopening the app after expiry auto-advances the session.
 - **Auto-submit.** When the test timer reaches `00:00`, answers lock and grading starts automatically.
 
 ### Retrieval test and feedback
@@ -64,16 +90,29 @@ The queue, the red/green status, and the chunks are not decoration: they are inc
 - **Submit early or let it auto-submit.** Early submission warns you when questions are blank.
 - **Rubric-based grading.** The grader receives the key points, model answers, mark allocations, and your answers. Partial credit is rounded to half marks, and **totals are computed in the app** from validated per-question scores rather than trusting a model-reported total.
 - **Detailed review.** Overall percentage, computed grade label, whole-answer feedback, strengths, gaps, concrete next steps, a **next TLS loop** suggestion, and a per-question card with your answer, the model answer, examiner feedback, and specific missing points.
-- **Markdown report download.** Save the entire graded session as a shareable/archivable `.md` report.
-- **Study again / new subject.** Restart the same subject (prefilled on the landing page) or start fresh.
+- **Markdown report download.** Save the entire graded session as a shareable/archivable `.md` report in the selected language.
+- **Study again / new subject.** Restart the same subject (prefilled on the landing page) or start fresh from the results screen.
+
+### Model, reasoning, and spend
+
+- **Default model:** `~deepseek/deepseek-flash-latest:floor`. The `:floor` suffix routes the request to OpenRouter's **cheapest provider** for that model. Any OpenRouter model ID works; append `:floor` to another model ID if you want the same price routing.
+- **Low reasoning by default.** Requests send `reasoning: { effort: "low" }` by default. Settings expose **Reasoning effort: Low / Medium / High**; higher effort can help on difficult subjects but uses more tokens.
+- **Legacy migration.** v1.0 stored `openai/gpt-4o-mini` as its untouched default and had no language field. On upgrade, that legacy setting is migrated to the new DeepSeek default; an explicitly chosen model in a v1.1+ settings record is preserved.
+- **Spend panel in Settings (workspace and popup).** Opening settings with a saved key (or pressing **Test key** / **Refresh**) calls OpenRouter's `/api/v1/key` endpoint and shows:
+  - **Spent on this key** (`usage`) as the headline amount;
+  - today, this week, and this month (`usage_daily`, `usage_weekly`, `usage_monthly`) when OpenRouter returns them;
+  - key limit and remaining (`limit`, `limit_remaining`) when a limit is set, or "No key spending limit set";
+  - when the figure was last updated, plus any error message.
+  
+  This is the spend OpenRouter attributes to the **current API key**, not an account-wide total across other keys.
 
 ### Reliability and configuration
 
-- **Bring-your-own-key settings:** OpenRouter API key (with show/hide and a **Test key** button), model ID (default `openai/gpt-4o-mini`), keyword count, study time, test time, and question counts.
-- **Strict response validation.** Every AI response must parse as JSON and satisfy exact counts/fields. A malformed response is automatically retried once with a repair note; if it still fails, you see a clear error with a retry path.
-- **Friendly API errors.** Invalid keys, insufficient credits, rate limits, bad model IDs, timeouts, and network failures each produce an actionable message.
+- **Bring-your-own-key settings:** OpenRouter API key (show/hide, **Test key**), model ID, reasoning effort, language, keyword count, study time, test time, and question counts.
+- **Strict response validation.** Every AI response must parse as JSON and satisfy exact counts/fields. A malformed response is automatically retried once with a repair note; if it still fails, you see a clear localized error with a retry path.
+- **Friendly, localized API errors.** Invalid keys, insufficient credits, rate limits, bad model IDs, timeouts, and network failures each produce an actionable message in English or French.
 - **No lost work on AI failure.** If test generation or grading fails, your notes, chunks, answers, and timer state are preserved; retry or open settings and try again.
-- **No build step.** Plain ES modules, one stylesheet, and a Manifest V3 service worker. Load the repository folder directly as an unpacked extension.
+- **No build step.** Plain ES modules, two stylesheets, and a Manifest V3 service worker. Load the repository folder directly as an unpacked extension.
 
 ## The method
 
@@ -119,26 +158,44 @@ cd blindmap-helper
 2. Turn on **Developer mode** (top-right).
 3. Click **Load unpacked** and select the `blindmap-helper` folder (the folder containing `manifest.json`).
 4. Pin **Blindmap Helper** to the toolbar.
-5. Click the icon. The app opens in a full tab and stays there for the whole session.
+5. Click the icon. The **popup launcher** opens.
 
-> **Why a full tab instead of a popup?** A popup closes as soon as you click elsewhere, which would kill a 30-minute notepad. The toolbar icon opens a dedicated tab, reuses it if it is already open, and opens it automatically on first install.
+## First run: straight from the extension icon
+
+1. Click the **Blindmap Helper** icon.
+2. In the popup, click **Set up key** (or the gear). Paste your OpenRouter API key, click **Test key** to verify it and load your spend, then **Save settings**. The popup returns to the launcher with your spend saved.
+3. Type a subject and press **Start sprint**.
+4. The popup writes a start request, closes itself, and opens (or focuses) the workspace tab. The workspace goes **straight into “Building your blindmap” → study board**; you never pass through the HTML landing page.
+
+If you prefer to configure things in the full workspace, click the external-link icon or **Open workspace (HTML)** in the popup footer. The workspace still has its own gear → Settings dialog, and the original landing page remains available when you open `app.html` directly, choose **Study again**, or choose **New subject** after results.
+
+## The popup and the full workspace
+
+| Surface | Purpose |
+| --- | --- |
+| **Popup** (`popup.html`) | Quick start with a subject; resume/review the active session; confirm replacement of an active session; full settings form (language, reasoning, API key + Test key, spend panel, model, counts/timers); **Open workspace (HTML)** links. |
+| **Workspace** (`app.html`) | The full study board, timers, tests, results, report download, and the TLS field-notes rail. It is a dedicated tab so the countdown and notepad survive focus changes and popup closures. |
+
+- The popup is **392 px wide**; its settings page scrolls inside Chrome's popup height limit. The header stays visible.
+- When the popup starts a session and a workspace tab is already open, the workspace receives a `chrome.storage.onChanged` event and switches immediately. If no workspace tab exists, the popup opens one and the workspace consumes the pending start request on load.
+- The start request is consumed before generation begins, so reloading the workspace never accidentally starts a second session.
 
 ## Set up OpenRouter
 
-1. Create an OpenRouter API key at [openrouter.ai/keys](https://openrouter.ai/keys). A key with a spending limit is recommended.
-2. Open Blindmap Helper and click **Connect OpenRouter** (or the gear icon → **Settings**).
-3. Paste the key. Click **Test key** to verify it against OpenRouter without spending tokens on a completion.
-4. Choose a model. The default is `openai/gpt-4o-mini`; any OpenRouter model ID that follows instructions and returns JSON works. Smaller, faster, inexpensive models are usually plenty for this workflow.
-5. Optionally adjust the session defaults, then click **Save settings**.
+1. Create an OpenRouter API key at [openrouter.ai/keys](https://openrouter.ai/keys). A key with a spending limit is recommended — the limit and remaining amount appear in the spend panel.
+2. Open Settings from the popup or workspace.
+3. Paste the key. Click **Test key** to verify it against `GET https://openrouter.ai/api/v1/key` without generating tokens. This also loads the spend panel.
+4. Leave the default model (`~deepseek/deepseek-flash-latest:floor`) and low reasoning, or choose another OpenRouter model ID / reasoning effort.
+5. Click **Save settings**.
 
 Your key is stored in `chrome.storage.local` inside your Chrome profile and is sent **only** to `https://openrouter.ai`. It is never synced, logged, or sent to a server owned by this project (there is no such server). Usage is billed by OpenRouter to your account.
 
 ## Using Blindmap Helper
 
-1. **Name your subject.** Type it on the landing page (for example, *Photosynthesis* or *The French Revolution*) and press **Start blindmap**. If you have no key yet, the app asks for one and remembers your subject.
-2. **Let the timer start.** Once the keywords arrive, they appear in random order and the countdown begins immediately.
-3. **Ask in red.** Under a keyword, type a question you are genuinely curious about and press `Enter`. Add as many as you like. `Shift+Enter` adds a newline inside a question. Everything you type in the notepad is red.
-4. **Turn it green when it is earned.** When you can explain the answer in your own words and connect it to another idea, click the circle beside the question. The question turns green. Click again to reopen it.
+1. **Start from the popup.** Click the icon, type a subject (for example, *Photosynthesis* or *La photosynthèse*), and press **Start sprint** / **Lancer le sprint**.
+2. **Let the timer start.** Once the keywords arrive, they appear in random order and the countdown begins immediately. All 15 default keywords fit on screen together.
+3. **Ask in red.** Click the dashed `+` on a keyword card. Type a question you are genuinely curious about and press `Enter`. Add as many as you like; the input stays open for fast entry. `Shift+Enter` adds a newline inside a question. Everything you type in the notepad is red.
+4. **Turn it green when it is earned.** When you can explain the answer in your own words and connect it to another idea, click the circle beside the question. The question turns green. Click again to reopen it. Leaving an empty add-question form closes it, keeping the board compact.
 5. **Chunk by moving.**
    - **Drag** the dotted grip to a chunk column, onto the dashed **New chunk** zone, or onto another card to drop it just before that card.
    - Or **click/press the grip** to open a destination menu (best for touch and keyboard).
@@ -146,47 +203,70 @@ Your key is stored in `chrome.storage.local` inside your Chrome profile and is s
    - Use **+ Add your own keyword** at the bottom of the inbox if the AI missed something.
 6. **Finish when the timer ends — or early.**
    - When the countdown hits `00:00`, the study board locks and the AI writes your test. You can also click **Finish early** and confirm.
-   - While studying, **Pause** freezes the countdown and the tab title starts with `Paused`.
-   - Reloading or closing the tab does not lose your work; reopen the app and the timer resumes from the correct remaining time.
+   - While studying, **Pause** freezes the countdown and the tab title starts with `Paused` / `En pause`.
+   - Reloading or closing the tab does not lose your work; reopen the workspace and the timer resumes from the correct remaining time. Reopening the popup shows the live remaining time too.
 7. **Take the retrieval test.** You get 10 minutes by default. Answers autosave. Click **Submit test** when done (you will be warned about blank answers), or let the timer reach `00:00` to auto-submit.
-8. **Review the feedback.** Read the overall grade, strengths, gaps, next steps, and TLS advice. Open each question card (incorrect/partial ones open by default) to compare your answer with the model answer and see what was missing. Click **Download report** to keep a Markdown copy.
+8. **Review the feedback.** Read the overall grade, strengths, gaps, next steps, and TLS advice. Incorrect/partial questions open by default so you can compare your answer with the model answer and see what was missing. Click **Download report** to keep a Markdown copy.
 9. **Close the loop.** Choose **Study this subject again** to return to the landing page with the subject prefilled, or **New subject** to start fresh.
 
 ### Keyboard and touch quick reference
 
 | Action | How |
 | --- | --- |
+| Open the add-question field for a keyword | Click or press `Enter` on its dashed `+` button |
 | Submit a new question or custom keyword | `Enter` in its input |
 | New line in a question or answer | `Shift+Enter` |
+| Cancel an empty add-question field | `Esc`, or click anywhere else |
 | Finish renaming a chunk / leave a field | `Enter` or click away |
 | Move a keyword without dragging | Click or press `Enter` on the grip button, then choose a destination |
 | Delete a question | `×` at the right of the question row, or clear its text and leave the field |
 | Pause / resume the study timer | **Pause** / **Resume** in the top bar |
 | Dismiss any dialog | `Esc` or click the backdrop |
+| Open the full workspace from the popup | External-link icon in the header, or **Open workspace (HTML)** |
+| Open the popup | Click the pinned extension icon |
 
 ## Settings reference
 
-| Setting | Default | Allowed range | Notes |
+| Setting | Default | Allowed values | Notes |
 | --- | --- | --- | --- |
-| OpenRouter API key | *(empty)* | — | Stored locally; **Test key** checks it against `/api/v1/key`. |
-| OpenRouter model ID | `openai/gpt-4o-mini` | Any valid OpenRouter model ID | Used for keywords, test generation, and grading. |
-| Keywords | `15` | 5–30 | Locked in when a session starts. |
+| Language | `English` | English / Français | Interface, AI output, report, notifications, validation errors. Live-previewed while the settings form is open; applies on **Save**. |
+| Reasoning effort | `Low` | Low / Medium / High | Sent as `reasoning: { effort }`. Low keeps the default DeepSeek Flash model fast and inexpensive. |
+| OpenRouter API key | *(empty)* | — | Stored locally; **Test key** checks it against `/api/v1/key` and refreshes the spend panel. |
+| OpenRouter model ID | `~deepseek/deepseek-flash-latest:floor` | Any valid OpenRouter model ID | `:floor` picks the cheapest provider for that model. Append `:floor` to another model if desired. |
+| Keywords | `15` | 5–30 | Locked in when a session starts. Compact layout is tuned for 15. |
 | Study sprint | `30` minutes | 1–120 | Locked in when a session starts. |
 | Test time | `10` minutes | 1–60 | Applies the next time a test is built. |
 | Short-answer questions | `5` | 3–8 | 2 marks each. Applies the next time a test is built. |
 | Long-answer questions | `2` | 1–4 | 5 marks each. Applies the next time a test is built. |
+| Spend panel | live | read-only | Current key spend, daily/weekly/monthly spend, key limit / remaining, last update time; **Refresh** re-queries OpenRouter. |
 
-Settings are saved in `chrome.storage.local` under `blindmap.settings.v1`. Changing settings during an active session never alters the running countdown; question counts and test time are read fresh when the test is generated.
+Settings are saved in `chrome.storage.local` under `blindmap.settings.v1`. Changing settings during an active session never alters the running countdown; question counts and test time are read fresh when the test is generated. Saving settings from the popup while a workspace tab is open updates that workspace's language and AI settings live (the timer keeps running).
 
 ## Screenshots
 
-| Landing | Retrieval test |
+**All 15 keywords fit without scrolling — compact study start**
+
+![Compact study start](docs/screenshots/study-start.png)
+
+**Active study board with red/green inquiry notes and chunks**
+
+![Study board with notes and chunks](docs/screenshots/study.png)
+
+| Popup launcher | Popup settings with spend |
 | --- | --- |
-| ![Landing page](docs/screenshots/setup.png) | ![Retrieval test](docs/screenshots/test.png) |
+| ![Popup launcher](docs/screenshots/popup.png) | ![Popup settings showing OpenRouter spend](docs/screenshots/popup-settings.png) |
+
+| French study board | Retrieval test |
+| --- | --- |
+| ![French study board](docs/screenshots/study-fr.png) | ![Retrieval test](docs/screenshots/test.png) |
+
+**Results and feedback**
 
 ![Results and feedback](docs/screenshots/results.png)
 
-<p align="center"><img src="docs/screenshots/mobile-study.png" alt="Mobile study workspace" width="320"></p>
+| Landing page | Mobile study board |
+| --- | --- |
+| ![Landing page](docs/screenshots/setup.png) | ![Mobile study board](docs/screenshots/mobile-study.png) |
 
 The screenshots use realistic mock data from `scripts/capture-screenshots.mjs`; no API key is shown. See also the full-length [results page capture](docs/screenshots/results-full.png).
 
@@ -196,25 +276,29 @@ The screenshots use realistic mock data from `scripts/capture-screenshots.mjs`; 
 
 ```text
 .
-├── manifest.json              # Manifest V3: permissions, icons, service worker
-├── background.js              # Opens/focuses the app tab; fires timer notifications
-├── app.html                   # App shell + settings / confirm / move dialogs
-├── styles.css                 # Design system and responsive layout (no framework)
+├── manifest.json              # Manifest V3: popup action, permissions, service worker
+├── background.js              # Localized alarm notifications; opens/focuses the workspace
+├── popup.html / popup.css     # 392 px toolbar popup shell and styles
+├── app.html                   # Workspace shell + dialog shells
+├── styles.css                 # Design system, compact sprint layout, responsive rules
 ├── src/
-│   ├── app.js                 # UI rendering, event delegation, session flow, timers
-│   ├── ai.js                  # Prompts, JSON extraction, validation, retries, grading math
-│   ├── openrouter.js          # Chat + key-validation requests, timeouts, error mapping
-│   ├── state.js               # Session creation, notes, chunks, test lifecycle, restore logic
+│   ├── popup.js               # Popup home/settings views, start-request handoff, usage
+│   ├── app.js                 # Workspace rendering, event delegation, timers, session flow
+│   ├── i18n.js                # English + French dictionaries, interpolation, currency/locale helpers
+│   ├── settings-ui.js         # Shared settings fields, full settings form, spend-panel markup
+│   ├── ai.js                  # Prompts (+ output-language directives), JSON validation, retries, grading math
+│   ├── openrouter.js          # Chat/key requests, reasoning effort, timeouts, error mapping
+│   ├── state.js               # Session, notes, chunks, test lifecycle, restore logic
 │   ├── timer.js               # Pure timer math (create/pause/resume/expiry/format)
-│   ├── settings.js            # Settings sanitising and form validation
+│   ├── settings.js            # Settings sanitising, legacy migration, localized form validation
 │   ├── storage.js             # chrome.storage.local wrapper
-│   ├── report.js              # Markdown report builder
+│   ├── report.js              # Localized Markdown report builder
 │   ├── constants.js           # Defaults, limits, stages, storage keys
 │   ├── utils.js               # Shuffle, escaping, rich text, formatting, debounce
 │   └── icons.js               # Inline SVG icons and logo mark
 ├── icons/                     # Extension icons
 ├── tests/
-│   ├── *.test.js              # Node unit tests (no dependencies)
+│   ├── *.test.js              # Node unit tests (no runtime dependencies)
 │   └── e2e/                   # Playwright tests loading the real unpacked extension
 ├── scripts/capture-screenshots.mjs
 └── docs/screenshots/
@@ -223,58 +307,91 @@ The screenshots use realistic mock data from `scripts/capture-screenshots.mjs`; 
 ### Session flow
 
 ```text
-Landing ──► generating keywords ──► STUDY (sticky countdown, red/green notes, chunks)
-                                      │
-                    timer ends / Finish early
-                                      ▼
-                              generating test ──► TEST (sticky countdown, answers autosave)
-                                      │                       │
-                                 error? retry        submit / timer ends
-                                      │                       ▼
-                                      └──────────────► grading ──► RESULTS ──► report / study again
-                                                         │
-                                                    error? retry
+Toolbar icon
+    │
+    ▼
+POPUP  ── Start sprint ──► write blindmap.start-request.v1 + focus/open workspace tab
+    │                                   │
+    │ Resume / Open workspace          ▼
+    └──────────────────────► WORKSPACE (app.html)
+                                        │
+              no pending request? ─► restore saved session, or show HTML landing
+              pending request?    ─► consume request ─► generating keywords
+                                                            │
+                                                            ▼
+STUDY (sticky countdown, compact keywords, red/green notes, chunks)
+    │ timer ends / Finish early
+    ▼
+generating test ──► TEST (sticky countdown, answers autosave)
+    │                         │ submit / timer ends
+    │ error? retry           ▼
+    └──────────────► grading ──► RESULTS ──► report / study again / new subject
+                         │
+                    error? retry
 ```
 
 ### AI requests
 
-All calls go to `https://openrouter.ai/api/v1/chat/completions` from the extension page with `Authorization: Bearer <key>`, `HTTP-Referer`, and `X-Title` headers.
+All calls go to `https://openrouter.ai/api/v1/chat/completions` from the extension page with `Authorization: Bearer <key>`, `HTTP-Referer`, and `X-Title` headers. Every request includes `reasoning: { effort }` (default `low`) and the model ID (default `~deepseek/deepseek-flash-latest:floor`).
 
 | Call | Temperature | Output contract | Failure handling |
 | --- | --- | --- | --- |
-| **Keywords** | 0.8 | `{"keywords": [exactly N unique strings]}` | Validate count/uniqueness; retry once with a repair note; then shuffle client-side. |
-| **Test** | 0.5 | `{"shortAnswer": [S questions], "longAnswer": [L questions]}` with `prompt`, `keyPoints`, `modelAnswer` | Validate exact counts and required fields; retry once; assign stable IDs `s1…`, `l1…` and fixed marks (2 / 5). |
-| **Grading** | 0.15 | `{"questions": [per-question marks/feedback/missing], "overallFeedback", "strengths", "gaps", "nextSteps", "tlsAdvice"}` | Verify every question ID is graded with a numeric score; retry once; clamp to 0…max, round to half marks, derive verdicts, compute totals and percentage locally. |
+| **Keywords** | 0.8 | `{"keywords": [exactly N unique strings]}` | Output language directive (`Write every keyword in French/English`); validate count/uniqueness; retry once with a repair note; then shuffle client-side. |
+| **Test** | 0.5 | `{"shortAnswer": [S questions], "longAnswer": [L questions]}` with `prompt`, `keyPoints`, `modelAnswer` | Output language directive; validate exact counts and required fields; retry once; assign stable IDs `s1…`, `l1…` and fixed marks (2 / 5). |
+| **Grading** | 0.15 | `{"questions": [per-question marks/feedback/missing], "overallFeedback", "strengths", "gaps", "nextSteps", "tlsAdvice"}` | Output language directive; verify every question ID is graded with a numeric score; retry once; clamp to 0…max, round to half marks, derive verdicts, compute totals and percentage locally; localize optional-field fallbacks. |
 
-The test prompt includes the full keyword list, chunk names with their members, and each keyword's questions tagged `[red]` or `[green]`. The grading prompt receives the mark scheme, key points, model answers, and the student's answers (blank answers are marked explicitly). Long inputs are truncated safely for the prompt while the stored session keeps the full text.
+The test prompt includes the full keyword list, chunk names with their members, and each keyword's questions tagged `[red]` or `[green]`. The grading prompt receives the mark scheme, key points, model answers, and the student's answers (blank answers are marked explicitly). Long inputs are truncated safely for the prompt while the stored session keeps the full text. JSON keys and verdict labels stay in English in prompts; all human-readable content is requested in the selected language.
+
+### Spend reporting
+
+- `GET https://openrouter.ai/api/v1/key` returns key metadata used by the spend panel: `label`, `usage`, `usage_daily`, `usage_weekly`, `usage_monthly`, `limit`, `limit_remaining`, `is_free_tier`. Missing/null numeric fields are omitted gracefully.
+- The spend panel refreshes automatically when Settings opens with a saved key, and whenever you press **Test key** or the panel's **Refresh** button. Results are cached only in memory for the open form; no spend data is persisted to the project.
+- Amounts are formatted as USD (`$0.42`, or `0,42 $` in French), with four decimals for tiny non-zero amounts.
+
+### Popup → workspace handoff
+
+1. The popup validates the subject and saves the draft.
+2. It writes `blindmap.start-request.v1 = { id, subject, createdAt }` to `chrome.storage.local`.
+3. It finds an existing `app.html` tab via `chrome.runtime.getContexts` and focuses it; otherwise it creates one with `chrome.tabs.create`.
+4. The workspace consumes and removes the request, invalidates any in-flight work, clears old alarms/session, and calls the normal start flow directly — no landing screen.
+5. If the workspace was already open, `chrome.storage.onChanged` triggers the same handler live. Duplicate request IDs are ignored.
 
 ### Timers and persistence
 
 - **Timers are timestamps, not decrementing counters.** A running timer stores `endsAt`; the visible clock is computed from `Date.now()` on every tick. Pausing stores `remainingMs`. This keeps time accurate if Chrome throttles the tab or the machine sleeps.
-- **Alarms back up the on-page ticker.** `chrome.alarms` wakes the service worker at `endsAt` to show a notification even if the app tab is backgrounded or closed. On reload, the page notices an expired timer and automatically generates the test or submits for grading.
-- **Everything is local.** `chrome.storage.local` holds three keys: `blindmap.settings.v1`, `blindmap.session.v1`, and `blindmap.draft-subject.v1`. Typing is saved with a short debounce; structural changes, phase transitions, timers, and test submissions save immediately. Writes are flushed on `pagehide`/hidden-tab transitions.
+- **Alarms back up the on-page ticker.** `chrome.alarms` wakes the service worker at `endsAt` to show a localized notification even if the workspace tab is backgrounded or closed. On reload, the page notices an expired timer and automatically generates the test or submits for grading.
+- **Everything is local.** `chrome.storage.local` holds `blindmap.settings.v1`, `blindmap.session.v1`, `blindmap.draft-subject.v1`, and the transient `blindmap.start-request.v1`. Typing is saved with a short debounce; structural changes, phase transitions, timers, and test submissions save immediately. Writes are flushed on `pagehide`/hidden-tab transitions.
 - **Restore is defensive.** Loaded sessions are rebuilt: invalid keywords are dropped, each keyword appears in exactly one column, the inbox is restored first, orphaned keywords return to the inbox, and corrupt or incompatible sessions are discarded.
-- **Error states are recoverable.** A failed test generation or grading pass stores the error against the session and renders a retry screen. Retrying reuses the saved notes/answers; it never charges ahead with a broken state.
+- **Error states are recoverable.** A failed test generation or grading pass stores the error against the session and renders a localized retry screen. Retrying reuses the saved notes/answers.
+
+### Localization
+
+- `src/i18n.js` holds complete English and French dictionaries, a dotted-path lookup helper, placeholder interpolation, locale helpers, and USD formatting. French typography adds non-breaking spaces before `: ; ! ?` and inside guillemets.
+- The workspace, popup, background notifications, settings fields, validation messages, error mapping, and Markdown report all read from the same dictionaries.
+- Selecting a language in Settings re-renders the settings form in that language before saving; cancelling reverts to the saved language. Saving re-renders the active workspace stage (study, test, results, or error) in the new language without touching the running timer.
+- AI output language is controlled by explicit prompt directives using the saved language setting.
 
 ### Extension entry points
 
-- `chrome.action.onClicked` → open the app tab, or focus the existing one via `chrome.runtime.getContexts`.
-- `chrome.runtime.onInstalled` (install only) → open the app automatically.
-- `chrome.alarms.onAlarm` → show a completion notification for the study or test timer.
-- `chrome.notifications.onClicked` → focus/open the app.
+- `action.default_popup` → `popup.html` (toolbar click).
+- Popup **Start sprint** → storage start request + focus/open `app.html`.
+- Popup **Resume** / external-link → focus existing `app.html` or open it.
+- `chrome.alarms.onAlarm` → localized study/test completion notification.
+- `chrome.notifications.onClicked` → focus/open the workspace.
 
 ## Privacy and permissions
 
 | Permission | Why it is requested |
 | --- | --- |
-| `storage` | Save settings, the active session, notes, test, and answers locally. |
+| `storage` | Save settings, the active session, notes, test, answers, draft subject, and the transient popup start request locally. |
 | `alarms` | Schedule a one-shot background alarm at the timer's end so you get a notification even when the tab is not focused. |
 | `notifications` | Show the study/test completion notification. |
-| `https://openrouter.ai/*` (host permission) | Send chat-completion and key-check requests from the extension to OpenRouter. |
+| `https://openrouter.ai/*` (host permission) | Send chat-completion requests and key/usage checks from the extension to OpenRouter. |
 
 - **No analytics, telemetry, ads, remote code, or project-owned backend.**
-- **API key:** stored only in `chrome.storage.local` in your browser profile. Any extension page or local process with access to your Chrome profile could read local storage, so use a limited/spending-capped key and don't use a shared Chrome profile if that matters to you.
+- **API key:** stored only in `chrome.storage.local` in your browser profile. Any extension page or local process with access to your Chrome profile could read local storage, so use a limited/spending-capped key and avoid shared Chrome profiles if that matters to you.
 - **Study content:** your subject, keywords, questions, answers, and feedback live in local storage. They leave the browser only in requests to OpenRouter (and whatever OpenRouter's own policies do with them).
+- **Spend checks:** the **Test key** / spend refresh sends your key to `GET https://openrouter.ai/api/v1/key`; this does not generate tokens or incur model usage.
 - **Downloads:** the **Download report** button creates a Markdown file using a local Blob; no network request is involved.
 - **Clearing data:** “Start over” removes the saved session; removing the extension removes its storage (subject to Chrome's behaviour).
 
@@ -286,95 +403,104 @@ The extension has no runtime dependencies and no bundler. Development dependenci
 npm install
 npx playwright install chromium
 
-npm test           # 50 Node unit tests: timers, state, settings, AI parsing/retry, grading math, API errors, report
-npm run test:e2e   # 6 Playwright scenarios against the real unpacked extension with OpenRouter mocked
+npm test           # 61 Node unit tests
+npm run test:e2e   # 9 Playwright scenarios against the real unpacked extension (OpenRouter mocked)
 node scripts/capture-screenshots.mjs   # regenerate docs/screenshots
 ```
 
 ### What is covered
 
-**Unit tests (`tests/*.test.js`)** — pure logic, run with Node's built-in test runner:
+**Unit tests (`tests/*.test.js`)** — 61 tests, run with Node's built-in test runner:
 
 - timer creation, pause/resume, expiry, clock formatting, urgency thresholds, restore repair;
 - session creation, dedupe, notes, red↔green toggling, custom keywords, chunk move/reorder/dissolve, stats, test lifecycle, restored-session repair;
-- settings repair and strict form validation;
-- JSON extraction, keyword/test/grading validation, automatic retry after invalid model output, no retry on API errors, half-mark rounding and clamping, totals computed locally;
-- OpenRouter request shape, auth headers, HTTP error mapping (401/402/403/404/429/5xx/400), network/timeout/empty responses, key validation;
-- Markdown report contents.
+- settings repair, legacy-model migration, language/reasoning sanitising, localized validation messages (English + French);
+- JSON extraction, keyword/test/grading validation, automatic retry after invalid model output, no retry on API errors, half-mark rounding and clamping, totals computed locally, localized error descriptions and French fallbacks;
+- output-language directives in all three prompts, and forwarding language + reasoning effort through generation helpers;
+- OpenRouter request shape (including `reasoning: { effort }`), auth headers, HTTP error mapping, network/timeout/empty responses, key validation with daily/weekly/monthly/limit metadata;
+- English and French Markdown reports.
 
-**End-to-end tests (`tests/e2e/blindmap.spec.js`)** — Playwright launches Chromium with the unpacked extension and intercepts `https://openrouter.ai/**` at the network boundary. No real API key or credits are needed. Scenarios cover:
+**End-to-end tests (`tests/e2e/blindmap.spec.js`)** — 9 Playwright scenarios launch Chromium with the unpacked extension and intercept `https://openrouter.ai/**` at the network boundary. No real API key or credits are needed:
 
-1. the complete loop — settings validation and key test, start, red/green notes, blank cleanup, chunk creation, drag-and-drop and button-based moves, custom keywords, pause persistence across reload, finish early, test generation, reload mid-test, blank-answer warning, grading, report download, study again, and alarm scheduling/cleanup;
-2. test-generation failure → saved notes → retry;
-3. expired study timer on reload → auto-build test; expired test timer → auto-submit → grading failure → retry;
-4. live countdown expiry (without reload) for both study and test timers;
-5. cancelling keyword generation and changing settings mid-generation never hijack the screen;
-6. mobile viewport (390 × 844): no page-level horizontal overflow, sticky timer while scrolling, touch-friendly move dialog, and test layout.
+1. **Complete loop (English)** — settings defaults (`~deepseek/deepseek-flash-latest:floor`, low reasoning), key test + localized spend panel, validation error, direct compact note entry, red/green toggling, blank cleanup, chunks, drag-and-drop and button moves, custom keywords, pause persistence across reload, finish early, test prompt context, reload mid-test, blank-answer warning, grading, report download, study again, alarms, and default model/reasoning headers on every AI call.
+2. **Test-generation failure** → localized error → notes preserved → retry.
+3. **Expired study timer on reload → auto-build; expired test timer → auto-submit → grading failure → retry.**
+4. **Live countdown expiry** (without reload) for both study and test timers.
+5. **Cancelling / saving settings during keyword generation** never hijacks the screen.
+6. **French end-to-end** — French settings preview, French key/usage messages, French landing/study/test/results/report, French AI language directives, and locale-formatted spend.
+7. **Popup launcher** — configure settings and see spend in the popup, start a session directly into a new workspace tab (no landing), resume/focus the existing tab, replace-confirm flow, and replace the active session in the same tab via the storage-event handoff.
+8. **Compact layout** — at 1366 × 768 and 1440 × 1000 all 15 keywords are visible with zero internal or page scrolling; keyword font ≤ 15 px; inline add-form behavior.
+9. **Mobile (390 × 844)** — first-run key prompt → auto-start, no page overflow, sticky timer while scrolling, touch-friendly move dialog, test layout.
 
-> **Note:** Automated tests mock OpenRouter, so they verify request/response handling rather than the live quality of any particular model. For real use, try your chosen model on a low-stakes subject first. Model availability and pricing are controlled by OpenRouter.
+> **Note:** Automated tests mock OpenRouter, so they verify request/response handling, localization directives, and UI logic rather than the live quality of any particular model. For real use, try the default on a low-stakes subject first. Model availability and pricing are controlled by OpenRouter.
 
 ### Adding or changing things
 
-- **Prompt changes:** edit `buildKeywordMessages`, `buildTestMessages`, or `buildGradingMessages` in `src/ai.js`. Keep the strict JSON shapes and update the parsers/validators and tests together.
-- **A new setting:** add the default and limit in `src/constants.js`, validation in `src/settings.js`, a field in `app.html`, and wiring in `src/app.js`; extend `tests/settings.test.js`.
-- **UI/style:** `styles.css` is organised by section with tokens at the top. No CSS framework is used.
+- **Translations:** add the key to both `en` and `fr` in `src/i18n.js`; placeholders use `{name}` and are interpolated with `fmt`.
+- **Prompt changes:** edit `buildKeywordMessages`, `buildTestMessages`, or `buildGradingMessages` in `src/ai.js`. Keep the strict JSON shapes and update the parsers/validators and tests together. Keep JSON keys and verdict values English; put user-facing language in the output-language directive.
+- **A new setting:** add the default and limit in `src/constants.js`, sanitising/validation in `src/settings.js`, a field in `src/settings-ui.js`, translations, and state wiring in `src/app.js` / `src/popup.js`; extend the unit and E2E tests.
+- **UI/style:** `styles.css` holds tokens, shared components, the compact sprint overrides, and responsive rules; `popup.css` holds the popup shell and compact settings layout.
 - **Icons:** `icons/` holds PNGs generated for 16/32/48/128 px; `src/icons.js` holds inline SVG UI icons.
 
 ## Limitations
 
-- **One active session at a time.** The latest session is restored on reload; starting a new session replaces it (download the report first if you want a permanent copy). There is no history dashboard yet.
+- **Spend is key-scoped.** The spend panel reports what OpenRouter's `/key` endpoint attributes to the current API key. If you use multiple keys, the account-wide total may be higher; an account-credits endpoint is not queried.
+- **Two languages only.** English and French are fully supported; adding more requires dictionary entries and review of generated prompt directives.
+- **Existing generated content is not re-translated.** Switching language mid-session changes the UI immediately, but text the AI already produced stays in its original language. The next AI call uses the new language.
+- **Single active session.** The latest session is restored on reload (including in the popup); starting a new session replaces it (the popup asks first). Download the report if you want a permanent copy. There is no history dashboard yet.
+- **Compact layout is tuned for 15 keywords.** At 1366 × 768 and 1440 × 1000 the default 15 all fit; with 25–30 keywords, many questions per card, or very short viewports, the keywords column scrolls internally by design.
+- **Popup settings scroll.** Chrome caps popup height; the language / reasoning / key / spend section is visible at the top and the model + session defaults sit below the fold.
 - **Bring your own key and pay OpenRouter directly.** The project has no server and cannot provide keys or subsidise usage.
-- **AI output is fallible.** Questions, model answers, and marks can be wrong or harsh; the review screen shows model answers and key-point-based feedback so you can judge them. Malformed JSON is retried once and then surfaced as an error.
-- **Fixed assessment format.** Short answers are always 2 marks and long answers 5 marks; there are no multiple-choice, cloze, or diagram questions yet. The UI and prompts are English-only.
-- **Desktop-first authoring.** The layout adapts to 390 px and offers touch/keyboard moving, but the full chunk board is most comfortable on a tablet or desktop. A full-tab UI is used instead of a popup so the timer and notepad survive focus changes.
+- **AI output is fallible.** Questions, model answers, and marks can be wrong or harsh; the review screen shows model answers and key-point-based feedback so you can judge them. Malformed JSON is retried once and then surfaced as a localized error.
+- **Fixed assessment format.** Short answers are always 2 marks and long answers 5 marks; there are no multiple-choice, cloze, or diagram questions yet.
 - **Chrome/Chromium only.** Built for Manifest V3 with Chrome 116+ APIs (`chrome.runtime.getContexts`, `dialog`, `field-sizing` as progressive enhancement).
-- **No canvas connector lines.** Chunks are represented as columns of keyword cards; visual mindmap links are a future feature.
+- **No canvas connector lines.** Chunks are represented as columns of compact keyword cards; visual mindmap links are a future feature.
 
 ## Possible future features
 
-These are ideas that fit naturally on top of the current architecture, roughly in order of learning impact:
+These fit naturally on top of the v1.1 architecture:
+
+### Launcher and platform
+- **More languages** (Spanish, German, etc.) with locale-aware test rubrics and plural rules.
+- **Account-wide spend** from OpenRouter's credits endpoint alongside per-key spend, plus per-session cost estimates from `usage.cost`.
+- **Side-panel mini timer** while browsing source material, complementary to the popup launcher and workspace tab.
+- **Sync sessions/reports without the key** via `chrome.storage.sync` or an optional account.
+- **Local/OpenAI-compatible model endpoints** (Ollama, LM Studio) with the same `:floor`/reasoning settings surfaced where supported.
+- **Popup quick-resume improvements:** recent subjects, last-session history, one-click retake.
+- **Firefox/Edge builds** and a PWA/mobile companion.
 
 ### Retrieval and memory
 - **Blind-map-from-memory mode.** After the sprint, hide the keyword list and notes, show an empty board, and have the learner rebuild their chunks from memory before comparing with their saved map.
-- **Spaced revision queue.** Schedule short re-tests at 1, 3, and 7 days (and let iCal/notifications remind you) — the natural next step after the initial high-intensity session.
-- **Adaptive re-test.** Generate a follow-up test focused on the question IDs and keywords you missed, or on chunks that stayed mostly red.
-- **Interleaving sessions.** Mix keywords or tests from two related subjects (e.g., photosynthesis + cellular respiration) to train discrimination.
-- **Retrieval streak and session history.** Keep past sessions with scores, answered rate, chunks, and test snapshots; show progress over time and weak keywords. Exportable archive first, optional encrypted sync later.
+- **Spaced revision queue.** Schedule short re-tests at 1, 3, and 7 days with notifications — the natural next step after the initial high-intensity session.
+- **Adaptive re-test.** Generate a follow-up test focused on question IDs/keywords missed, or on chunks that stayed mostly red.
+- **Interleaving sessions.** Mix keywords or tests from two related subjects to train discrimination.
+- **Session history and trends.** Keep past sessions with scores, answered rate, chunks, and spend; show progress over time and weak keywords.
 
 ### AI coach and prompts
 - **Socratic hint mode.** A "nudge me" button that asks a guiding question instead of giving an answer while you work a red question.
-- **Chunk suggestions.** Optionally ask the model for 2–3 possible chunking schemes *after* you have made your own, so it never replaces your first attempt.
+- **Chunk suggestions.** Optionally ask the model for 2–3 possible chunking schemes *after* you have made your own.
 - **Question-quality feedback.** Flag vague or recall-only questions and suggest sharper "why / how / compare / apply" phrasing.
 - **Teach-back / Feynman prompt.** Ask the learner to explain a chunk in plain language; the model grades the explanation for gaps.
-- **Exam-board or syllabus alignment.** Let the learner paste a syllabus or learning objectives and generate keywords/questions mapped to them.
-- **Multi-language UI and sessions.** Generate keywords/tests in the learner's chosen language while keeping the interface localised.
+- **Exam-board or syllabus alignment.** Paste a syllabus or learning objectives and generate keywords/questions mapped to them.
 
 ### Board and authoring
-- **Canvas view with connector lines.** Auto-arrange chunks as a mindmap, allow cross-links between keywords, and switch between board and canvas layouts.
-- **Card collapse and search.** Collapse all cards in a chunk, filter by red/green status, and search questions across the board.
-- **Rich notes and images.** Attach short answers, diagrams, or textbook snippets to questions; snap a photo/PDF page and extract candidate keywords.
-- **Export options.** Chunk outline as Markdown/OPML, flashcards as Anki CSV/APKG, or a full session archive (JSON) for backup.
+- **Canvas view with connector lines.** Auto-arrange chunks as a mindmap, allow cross-links between keywords, and switch between compact board and canvas layouts.
+- **Collapse/search tools.** Collapse all cards in a chunk, filter by red/green status, and search questions across the board.
+- **Rich notes and imports.** Attach answers, diagrams, or textbook snippets to questions; snap a photo/PDF page and extract candidate keywords.
+- **Export options.** Chunk outline as Markdown/OPML, flashcards as Anki CSV/APKG, or a full session archive (JSON).
 - **Undo/redo for board moves.** A small history stack for accidental chunk dissolves or drops.
 
 ### Assessment
 - **More question types.** Multiple choice, cloze, labelling a diagram, or numerical questions with tolerance.
-- **Rubric presets.** Choose mark schemes by exam style, or supply your own rubric per session.
+- **Rubric presets and configurable marks.** Choose mark schemes by exam style or let the learner set marks per question type.
 - **Oral/teach-back answers.** Speech-to-text recordings for long answers with the same grading pipeline.
-- **Configurable marks.** Let the learner set marks per question type instead of fixed 2/5.
-- **Custom test title/instructions** and an optional "closed notes" reminder screen before the timer starts.
-
-### Platform and workflow
-- **Side-panel / popup quick controls.** A compact side panel that shows only the countdown and quick-add question while browsing source material, with the full board in the tab.
-- **Cross-device sync without the key.** Sync sessions/reports via `chrome.storage.sync` or an optional account; the API key should remain device-local or be stored in a session-only vault.
-- **Local and OpenAI-compatible models.** Allow an OpenRouter-compatible base URL for Ollama/LM Studio so privacy-sensitive learners can run a local model.
-- **Study templates and classroom mode.** Shareable subject presets, and a teacher view that compares anonymised score/gap patterns.
-- **Accessibility polish.** Font-size controls, high-contrast and sepia/dark themes, a command palette, and optional spoken timer announcements.
 
 ## Credits and references
 
 - **Justin Sung / iCanStudy — Traffic Light System and inquiry-based learning.** The red/green prompt-and-answer cycle, "collecting and processing" notes, and chunking behaviours are based on the inquiry-based learning / TLS lessons published by iCanStudy. See [iCanStudy](https://www.icanstudy.com/) and Justin Sung's [YouTube channel](https://www.youtube.com/@JustinSung).
 - **Ahmni — High Intensity Mindmap Training – Train Learning Like a Sport.** Reference for the timed, high-intensity session format and immediate retrieval test: [watch on YouTube](https://www.youtube.com/watch?v=Mgk0I6o5UG0). More mindmap practice material: [Ahmni's Mindmap Practice List](https://ahmni.app/blog/mindmap-practice-list) and [GRINDE Maps vs Buzan Mindmaps](https://ahmni.app/blog/icanstudy-grinde-maps-vs-buzan-mindmaps/).
-- **OpenRouter** for a single API surface across models: [openrouter.ai](https://openrouter.ai/).
+- **OpenRouter** for a single API surface across models, price routing (`:floor`), reasoning effort, and usage reporting: [openrouter.ai](https://openrouter.ai/).
+- **DeepSeek Flash Latest** on OpenRouter (`~deepseek/deepseek-flash-latest`), used with `:floor` and low reasoning as the default.
 - Built with vanilla ES modules, Chrome Manifest V3, and Playwright for end-to-end testing. No runtime third-party libraries are bundled.
 
 This project is an independent study tool. It does **not** include, reproduce, or redistribute any iCanStudy course material, and it is **not affiliated with Justin Sung, iCanStudy, or Ahmni**.

@@ -2,6 +2,7 @@ import { LONG_MARKS, SHORT_MARKS } from './constants.js';
 import { openRouterChat, OpenRouterError } from './openrouter.js';
 import { getKeywordEntries, getTestQuestions } from './state.js';
 import { clamp, normalizeWhitespace, shuffle, truncate } from './utils.js';
+import { fmt, getMessages, languageNameForModel, normalizeLanguage } from './i18n.js';
 
 export class AIResponseError extends Error {
   constructor(message) {
@@ -11,9 +12,29 @@ export class AIResponseError extends Error {
   }
 }
 
-export function describeAIError(error) {
-  if (error instanceof OpenRouterError || error instanceof AIResponseError) return error.message;
-  return 'Something went wrong while talking to the AI. Please retry.';
+export function describeAIError(error, language = 'en') {
+  const messages = getMessages(language);
+  if (error instanceof AIResponseError) return messages.errors.ai.bad_response;
+  if (error instanceof OpenRouterError) {
+    const code = error.code;
+    if (code === 'bad_request') {
+      if (/model/i.test(error.providerMessage || '')) {
+        return fmt(messages.errors.api.bad_model, { model: error.model || '?' });
+      }
+      if (error.providerMessage) {
+        return fmt(messages.errors.api.bad_request_detail, { detail: truncate(error.providerMessage, 180) });
+      }
+      return messages.errors.api.bad_request;
+    }
+    if (code === 'provider_error') {
+      return fmt(messages.errors.api.provider_error, { detail: truncate(error.providerMessage || '', 180) });
+    }
+    if (code === 'http_error') {
+      return fmt(messages.errors.api.http_error, { status: error.status ?? '?' });
+    }
+    if (typeof messages.errors.api[code] === 'string') return messages.errors.api[code];
+  }
+  return messages.errors.generic;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -76,7 +97,7 @@ function appendRetryNote(messages, retryNote) {
   return next;
 }
 
-async function callJsonModel({ chatImpl = openRouterChat, apiKey, model, messages, temperature, maxTokens, parse, attempts = 2 }) {
+async function callJsonModel({ chatImpl = openRouterChat, apiKey, model, messages, temperature, maxTokens, reasoningEffort = 'low', parse, attempts = 2 }) {
   let retryNote = '';
   let lastError = null;
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
@@ -86,6 +107,7 @@ async function callJsonModel({ chatImpl = openRouterChat, apiKey, model, message
       messages: appendRetryNote(messages, retryNote),
       temperature,
       maxTokens,
+      reasoningEffort,
     });
     const content = typeof response === 'string' ? response : response?.content;
     try {
@@ -103,7 +125,7 @@ async function callJsonModel({ chatImpl = openRouterChat, apiKey, model, message
 /*                              Keyword generation                            */
 /* -------------------------------------------------------------------------- */
 
-export function buildKeywordMessages(subject, count) {
+export function buildKeywordMessages(subject, count, language = 'en') {
   const system = [
     'You are the session designer for Blindmap Helper, a study tool built on inquiry-based learning and the Traffic Light System (TLS).',
     'You design blindmap starting lists: high-yield keywords that are deliberately presented out of order so the learner has to build structure themselves.',
@@ -113,6 +135,9 @@ export function buildKeywordMessages(subject, count) {
   const user = `Design a blindmap starting list for the subject below.
 
 SUBJECT: """${subject}"""
+
+OUTPUT LANGUAGE
+Write every keyword in ${languageNameForModel(language)}. Keep each keyword natural and concise in that language.
 
 TASK
 Return exactly ${count} keywords or short phrases that are the most central, high-yield concepts for understanding this subject at a serious academic level.
@@ -163,15 +188,16 @@ export function parseKeywordsResponse(content, count) {
   return keywords;
 }
 
-export async function generateKeywords({ subject, count, apiKey, model, chatImpl = openRouterChat, rng = Math.random }) {
+export async function generateKeywords({ subject, count, apiKey, model, language = 'en', reasoningEffort = 'low', chatImpl = openRouterChat, rng = Math.random }) {
   const requested = Math.max(1, Math.round(Number(count) || 15));
   const keywords = await callJsonModel({
     chatImpl,
     apiKey,
     model,
-    messages: buildKeywordMessages(subject, requested),
+    messages: buildKeywordMessages(subject, requested, normalizeLanguage(language)),
     temperature: 0.8,
-    maxTokens: Math.max(700, requested * 40),
+    maxTokens: Math.max(900, requested * 50),
+    reasoningEffort,
     parse: (content) => parseKeywordsResponse(content, requested),
   });
   // Belt and braces: the prompt asks for unordered keywords, and we also
@@ -224,7 +250,7 @@ export function buildStudyContext(session, maxChars = 14_000) {
   };
 }
 
-export function buildTestMessages({ subject, session, shortCount, longCount }) {
+export function buildTestMessages({ subject, session, shortCount, longCount, language = 'en' }) {
   const context = buildStudyContext(session);
   const system = [
     'You are an examiner writing a short retrieval test for a student who has just finished a timed blindmap study sprint.',
@@ -248,6 +274,9 @@ ${chunkBlock}
 
 STUDENT'S INQUIRY NOTES (red = still open; green = the student answered and consolidated it):
 ${notesBlock}
+
+OUTPUT LANGUAGE
+Write every question prompt, keyPoint and modelAnswer in ${languageNameForModel(language)}. Do not translate the JSON keys.
 
 TASK
 - Write exactly ${shortCount} short-answer questions (worth ${SHORT_MARKS} marks each; answerable in 2–4 sentences) and exactly ${longCount} long-answer questions (worth ${LONG_MARKS} marks each; answerable in 1–3 paragraphs).
@@ -322,16 +351,17 @@ export function parseTestResponse(content, { shortCount, longCount }) {
   return { shortAnswer, longAnswer };
 }
 
-export async function generateTest({ subject, session, shortCount, longCount, apiKey, model, chatImpl = openRouterChat }) {
+export async function generateTest({ subject, session, shortCount, longCount, apiKey, model, language = 'en', reasoningEffort = 'low', chatImpl = openRouterChat }) {
   const shortTotal = Math.max(1, Math.round(Number(shortCount) || 5));
   const longTotal = Math.max(1, Math.round(Number(longCount) || 2));
   return callJsonModel({
     chatImpl,
     apiKey,
     model,
-    messages: buildTestMessages({ subject, session, shortCount: shortTotal, longCount: longTotal }),
+    messages: buildTestMessages({ subject, session, shortCount: shortTotal, longCount: longTotal, language: normalizeLanguage(language) }),
     temperature: 0.5,
-    maxTokens: 2600 + (shortTotal + longTotal) * 120,
+    maxTokens: 3600 + (shortTotal + longTotal) * 150,
+    reasoningEffort,
     parse: (content) => parseTestResponse(content, { shortCount: shortTotal, longCount: longTotal }),
   });
 }
@@ -340,7 +370,7 @@ export async function generateTest({ subject, session, shortCount, longCount, ap
 /*                                   Grading                                  */
 /* -------------------------------------------------------------------------- */
 
-export function buildGradingMessages(session) {
+export function buildGradingMessages(session, language = 'en') {
   const questions = getTestQuestions(session);
   const system = [
     'You are a rigorous but fair examiner grading a student\'s retrieval test.',
@@ -372,6 +402,9 @@ ${schemeLines.join('\n')}
 STUDENT ANSWERS
 ${answerLines.join('\n')}
 
+OUTPUT LANGUAGE
+Write every feedback, missing item, overallFeedback, strengths, gaps, nextSteps and tlsAdvice entry in ${languageNameForModel(language)}. Do not translate the JSON keys or the verdict values.
+
 GRADING RULES
 1. Award marks only for ideas the student actually demonstrated. Do not infer knowledge they did not show.
 2. Award partial credit. For a 2-mark question, 1 mark is appropriate for one solid relevant idea or an essentially correct but incomplete answer. For a 5-mark question, distribute marks across accurate key points, explanation of mechanism/cause-effect, and integration across ideas. Never exceed the maximum.
@@ -402,14 +435,20 @@ Return strict JSON only:
 }
 
 export function gradeLabelFor(percentage) {
-  if (percentage >= 90) return { label: 'Excellent', band: 'high' };
-  if (percentage >= 80) return { label: 'Strong', band: 'high' };
-  if (percentage >= 70) return { label: 'Solid', band: 'mid' };
-  if (percentage >= 60) return { label: 'Developing', band: 'mid' };
-  return { label: 'Needs another loop', band: 'low' };
+  if (percentage >= 90) return { key: 'excellent', band: 'high' };
+  if (percentage >= 80) return { key: 'strong', band: 'high' };
+  if (percentage >= 70) return { key: 'solid', band: 'mid' };
+  if (percentage >= 60) return { key: 'developing', band: 'mid' };
+  return { key: 'needsLoop', band: 'low' };
 }
 
-export function normalizeGrading(session, parsed, now = Date.now()) {
+export function gradeKeyFor(grading) {
+  if (grading && typeof grading.gradeKey === 'string') return grading.gradeKey;
+  return gradeLabelFor(Number(grading?.percentage) || 0).key;
+}
+
+export function normalizeGrading(session, parsed, now = Date.now(), language = 'en') {
+  const fallback = getMessages(language).gradingFallback;
   if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.questions)) {
     throw new AIResponseError('Expected a JSON object with a "questions" array.');
   }
@@ -430,7 +469,7 @@ export function normalizeGrading(session, parsed, now = Date.now()) {
     }
     const awarded = clamp(Math.round(rawAwarded * 2) / 2, 0, question.marks);
     const verdict = awarded >= question.marks ? 'correct' : awarded > 0 ? 'partial' : 'incorrect';
-    const feedback = nonEmptyString(item.feedback) || 'No specific feedback was returned for this answer.';
+    const feedback = nonEmptyString(item.feedback) || fallback.noQuestionFeedback;
     const missing = Array.isArray(item.missing)
       ? item.missing.map((entry) => normalizeWhitespace(entry)).filter(Boolean).slice(0, 8)
       : [];
@@ -447,36 +486,34 @@ export function normalizeGrading(session, parsed, now = Date.now()) {
   const score = Math.round(gradedQuestions.reduce((total, question) => total + question.awarded, 0) * 10) / 10;
   const maxScore = gradedQuestions.reduce((total, question) => total + question.max, 0);
   const percentage = maxScore > 0 ? clamp(Math.round((score / maxScore) * 100), 0, 100) : 0;
-  const { label, band } = gradeLabelFor(percentage);
+  const { key, band } = gradeLabelFor(percentage);
 
   return {
     questions: gradedQuestions,
     score,
     maxScore,
     percentage,
-    gradeLabel: label,
+    gradeKey: key,
     gradeBand: band,
-    overallFeedback:
-      nonEmptyString(parsed.overallFeedback) ||
-      'Your test has been graded. Review each question below and use the gaps to plan your next TLS loop.',
-    strengths: sanitizeList(parsed.strengths, 4, ['You completed the retrieval checkpoint and now have specific gaps to target.']),
-    gaps: sanitizeList(parsed.gaps, 4, ['Review the lower-scoring questions above.']),
-    nextSteps: sanitizeList(parsed.nextSteps, 4, ['Re-study the gaps above, then retry a fresh blindmap on this subject.']),
-    tlsAdvice:
-      nonEmptyString(parsed.tlsAdvice) ||
-      'Write a red question for every gap above, answer each in your own words, then turn it green.',
+    overallFeedback: nonEmptyString(parsed.overallFeedback) || fallback.overallFeedback,
+    strengths: sanitizeList(parsed.strengths, 4, fallback.strengths),
+    gaps: sanitizeList(parsed.gaps, 4, fallback.gaps),
+    nextSteps: sanitizeList(parsed.nextSteps, 4, fallback.nextSteps),
+    tlsAdvice: nonEmptyString(parsed.tlsAdvice) || fallback.tlsAdvice,
     gradedAt: now,
   };
 }
 
-export async function gradeTest({ session, apiKey, model, chatImpl = openRouterChat }) {
+export async function gradeTest({ session, apiKey, model, language = 'en', reasoningEffort = 'low', chatImpl = openRouterChat }) {
+  const outputLanguage = normalizeLanguage(language);
   return callJsonModel({
     chatImpl,
     apiKey,
     model,
-    messages: buildGradingMessages(session),
+    messages: buildGradingMessages(session, outputLanguage),
     temperature: 0.15,
-    maxTokens: 4200,
-    parse: (content) => normalizeGrading(session, extractJsonObject(content)),
+    maxTokens: 5600,
+    reasoningEffort,
+    parse: (content) => normalizeGrading(session, extractJsonObject(content), Date.now(), outputLanguage),
   });
 }

@@ -1,3 +1,6 @@
+import { STORAGE_KEYS } from './src/constants.js';
+import { getMessages, normalizeLanguage } from './src/i18n.js';
+
 const APP_PAGE = 'app.html';
 const STUDY_ALARM = 'blindmap-study-timer';
 const TEST_ALARM = 'blindmap-test-timer';
@@ -40,30 +43,24 @@ function showNotification(id, title, message) {
   }
 }
 
-chrome.action.onClicked.addListener(() => {
-  openApp().catch((error) => console.warn('Blindmap Helper: could not open the app.', error));
-});
-
-chrome.runtime.onInstalled.addListener((details) => {
-  if (details.reason === 'install') {
-    openApp().catch(() => {});
+async function currentMessages() {
+  try {
+    const stored = await chrome.storage.local.get(STORAGE_KEYS.settings);
+    const language = normalizeLanguage(stored?.[STORAGE_KEYS.settings]?.language);
+    return getMessages(language);
+  } catch {
+    return getMessages('en');
   }
-});
+}
 
-chrome.alarms.onAlarm.addListener((alarm) => {
+chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name === STUDY_ALARM) {
-    showNotification(
-      'blindmap-study-complete',
-      'Study sprint complete',
-      'Time is up. Open Blindmap Helper to build your retrieval test.',
-    );
+    const m = await currentMessages();
+    showNotification('blindmap-study-complete', m.notify.studyTitle, m.notify.studyBody);
   }
   if (alarm.name === TEST_ALARM) {
-    showNotification(
-      'blindmap-test-complete',
-      'Retrieval test time is up',
-      'Open Blindmap Helper to finish and grade your test.',
-    );
+    const m = await currentMessages();
+    showNotification('blindmap-test-complete', m.notify.testTitle, m.notify.testBody);
   }
 });
 

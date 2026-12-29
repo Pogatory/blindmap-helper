@@ -37,6 +37,7 @@ test('openRouterChat sends the expected request and returns assistant content', 
     messages: [{ role: 'user', content: 'Hello' }],
     temperature: 0.2,
     max_tokens: 300,
+    reasoning: { effort: 'low' },
   });
 });
 
@@ -126,9 +127,54 @@ test('validateApiKey calls the key endpoint and reports metadata', async () => {
   assert.equal(captured.url, 'https://openrouter.ai/api/v1/key');
   assert.equal(captured.init.method, 'GET');
   assert.equal(captured.init.headers.Authorization, 'Bearer sk-or-v1-abc');
-  assert.deepEqual(info, { valid: true, label: 'study key', usage: 1.25, limit: 10, isFreeTier: false });
+  assert.deepEqual(info, {
+    valid: true,
+    label: 'study key',
+    usage: 1.25,
+    usageDaily: null,
+    usageWeekly: null,
+    usageMonthly: null,
+    limit: 10,
+    limitRemaining: null,
+    isFreeTier: false,
+  });
 
   const invalidFetch = async () => jsonResponse({ error: { message: 'Invalid key' } }, 401);
   await assert.rejects(() => validateApiKey({ apiKey: 'bad', fetchImpl: invalidFetch }), /rejected the API key/);
   await assert.rejects(() => validateApiKey({ apiKey: '', fetchImpl }), /Enter an OpenRouter API key/);
+});
+
+test('openRouterChat forwards the selected reasoning effort', async () => {
+  let capturedBody;
+  const fetchImpl = async (_url, init) => {
+    capturedBody = JSON.parse(init.body);
+    return jsonResponse({ choices: [{ message: { content: 'ok' } }] });
+  };
+  await openRouterChat({ apiKey: 'k', model: 'm', messages: [{ role: 'user', content: 'Hi' }], fetchImpl, reasoningEffort: 'high' });
+  assert.deepEqual(capturedBody.reasoning, { effort: 'high' });
+  await openRouterChat({ apiKey: 'k', model: 'm', messages: [{ role: 'user', content: 'Hi' }], fetchImpl, reasoningEffort: 'not-real' });
+  assert.deepEqual(capturedBody.reasoning, { effort: 'low' });
+});
+
+test('validateApiKey returns daily, weekly, monthly, and limit metadata when present', async () => {
+  const fetchImpl = async () =>
+    jsonResponse({
+      data: {
+        label: 'limited key',
+        usage: 1.5,
+        usage_daily: 0.05,
+        usage_weekly: 0.4,
+        usage_monthly: 1.5,
+        limit: 10,
+        limit_remaining: 8.5,
+        is_free_tier: false,
+      },
+    });
+  const info = await validateApiKey({ apiKey: 'sk-or-v1-abc', fetchImpl });
+  assert.equal(info.usage, 1.5);
+  assert.equal(info.usageDaily, 0.05);
+  assert.equal(info.usageWeekly, 0.4);
+  assert.equal(info.usageMonthly, 1.5);
+  assert.equal(info.limit, 10);
+  assert.equal(info.limitRemaining, 8.5);
 });

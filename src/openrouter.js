@@ -6,13 +6,20 @@ const APP_REFERER = 'https://github.com/Pogatory/blindmap-helper';
 const DEFAULT_TIMEOUT_MS = 90_000;
 
 export class OpenRouterError extends Error {
-  constructor(message, { status = null, code = 'openrouter_error', providerMessage = '' } = {}) {
+  constructor(message, { status = null, code = 'openrouter_error', providerMessage = '', model = '' } = {}) {
     super(message);
     this.name = 'OpenRouterError';
     this.status = status;
     this.code = code;
     this.providerMessage = providerMessage;
+    this.model = model;
   }
+}
+
+const REASONING_EFFORTS = new Set(['low', 'medium', 'high']);
+
+export function normalizeReasoningEffort(value) {
+  return REASONING_EFFORTS.has(value) ? value : 'low';
 }
 
 function providerMessageFrom(data) {
@@ -30,6 +37,7 @@ function httpError(status, providerMessage, model) {
         status,
         code: 'bad_request',
         providerMessage,
+        model,
       });
     }
     return new OpenRouterError(`OpenRouter rejected the request${provider ? `: ${provider}.` : '.'}`, {
@@ -132,6 +140,7 @@ export async function openRouterChat({
   messages,
   temperature = 0.5,
   maxTokens = 2000,
+  reasoningEffort = 'low',
   fetchImpl = globalThis.fetch,
   signal,
   timeoutMs = DEFAULT_TIMEOUT_MS,
@@ -165,6 +174,7 @@ export async function openRouterChat({
         messages,
         temperature,
         max_tokens: maxTokens,
+        reasoning: { effort: normalizeReasoningEffort(reasoningEffort) },
       }),
       signal: request.signal,
     });
@@ -253,11 +263,20 @@ export async function validateApiKey({ apiKey, fetchImpl = globalThis.fetch, sig
   }
 
   const info = data?.data ?? {};
+  const numberOrNull = (value) => {
+    if (value === null || value === undefined || value === '') return null;
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  };
   return {
     valid: true,
     label: typeof info.label === 'string' ? info.label : '',
-    usage: Number.isFinite(Number(info.usage)) ? Number(info.usage) : null,
-    limit: Number.isFinite(Number(info.limit)) ? Number(info.limit) : null,
+    usage: numberOrNull(info.usage),
+    usageDaily: numberOrNull(info.usage_daily),
+    usageWeekly: numberOrNull(info.usage_weekly),
+    usageMonthly: numberOrNull(info.usage_monthly),
+    limit: numberOrNull(info.limit),
+    limitRemaining: numberOrNull(info.limit_remaining),
     isFreeTier: Boolean(info.is_free_tier),
   };
 }

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   AIResponseError,
   buildGradingMessages,
+  buildKeywordMessages,
   buildStudyContext,
   buildTestMessages,
   describeAIError,
@@ -198,12 +199,12 @@ test('generateTest retries malformed test JSON and returns a complete test', asy
   assert.match(chatImpl.calls[1].messages[1].content, /RETRY NOTE/);
 });
 
-test('gradeLabelFor returns the expected labels and bands', () => {
-  assert.deepEqual(gradeLabelFor(95), { label: 'Excellent', band: 'high' });
-  assert.deepEqual(gradeLabelFor(80), { label: 'Strong', band: 'high' });
-  assert.deepEqual(gradeLabelFor(70), { label: 'Solid', band: 'mid' });
-  assert.deepEqual(gradeLabelFor(60), { label: 'Developing', band: 'mid' });
-  assert.deepEqual(gradeLabelFor(59), { label: 'Needs another loop', band: 'low' });
+test('gradeLabelFor returns the expected keys and bands', () => {
+  assert.deepEqual(gradeLabelFor(95), { key: 'excellent', band: 'high' });
+  assert.deepEqual(gradeLabelFor(80), { key: 'strong', band: 'high' });
+  assert.deepEqual(gradeLabelFor(70), { key: 'solid', band: 'mid' });
+  assert.deepEqual(gradeLabelFor(60), { key: 'developing', band: 'mid' });
+  assert.deepEqual(gradeLabelFor(59), { key: 'needsLoop', band: 'low' });
 });
 
 test('normalizeGrading computes totals from awarded marks instead of trusting AI totals', () => {
@@ -225,7 +226,7 @@ test('normalizeGrading computes totals from awarded marks instead of trusting AI
   assert.equal(grading.score, 13);
   assert.equal(grading.maxScore, 20);
   assert.equal(grading.percentage, 65);
-  assert.equal(grading.gradeLabel, 'Developing');
+  assert.equal(grading.gradeKey, 'developing');
   assert.equal(grading.gradeBand, 'mid');
   assert.equal(grading.gradedAt, 777);
   assert.deepEqual(grading.questions[0].missing, []);
@@ -249,7 +250,7 @@ test('normalizeGrading clamps scores, rounds to half marks, and derives verdicts
   assert.equal(grading.score, 7);
   assert.equal(grading.maxScore, 11);
   assert.equal(grading.percentage, 64);
-  assert.equal(grading.gradeLabel, 'Developing');
+  assert.equal(grading.gradeKey, 'developing');
   assert.equal(grading.overallFeedback.length > 10, true);
   assert.ok(grading.strengths.length >= 1);
   assert.ok(grading.gaps.length >= 1);
@@ -303,11 +304,69 @@ test('gradeTest throws an AIResponseError after repeated invalid grades', async 
   assert.equal(chatImpl.calls.length, 2);
 });
 
-test('describeAIError only exposes friendly messages for known error types', () => {
+test('describeAIError localizes friendly messages for known error types', () => {
   assert.equal(
     describeAIError(new OpenRouterError('OpenRouter rejected the API key.', { code: 'invalid_key' })),
-    'OpenRouter rejected the API key.',
+    'OpenRouter rejected the API key. Check your key in Settings.',
   );
-  assert.equal(describeAIError(new AIResponseError('Bad JSON.')), 'Bad JSON.');
+  assert.equal(describeAIError(new AIResponseError('Bad JSON.')), 'The AI returned an unexpected response. Please retry.');
   assert.match(describeAIError(new TypeError('boom')), /Something went wrong/);
+
+  assert.equal(
+    describeAIError(new OpenRouterError('raw', { code: 'invalid_key' }), 'fr'),
+    'OpenRouter a refusé la clé API. Vérifiez votre clé dans les réglages.',
+  );
+  assert.equal(
+    describeAIError(new AIResponseError('Bad JSON.'), 'fr'),
+    'L’IA a renvoyé une réponse inattendue. Veuillez réessayer.',
+  );
+  assert.match(
+    describeAIError(new OpenRouterError('bad', { code: 'bad_request', providerMessage: 'model not found', model: 'x/y' }), 'fr').replace(/\u00a0/g, ' '),
+    /Le modèle « x\/y » n’est pas disponible/,
+  );
+  assert.match(describeAIError(new OpenRouterError('rate', { code: 'rate_limited' }), 'fr'), /limité la fréquence/);
+  assert.match(describeAIError(new TypeError('boom'), 'fr'), /erreur est survenue/);
+});
+
+test('prompts instruct the model to write output in French when requested', () => {
+  const keywordMessages = buildKeywordMessages('La photosynthèse', 15, 'fr');
+  assert.match(keywordMessages[1].content, /OUTPUT LANGUAGE/);
+  assert.match(keywordMessages[1].content, /Write every keyword in French/);
+
+  const session = makeSession(4);
+  const testMessages = buildTestMessages({ subject: 'La photosynthèse', session, shortCount: 5, longCount: 2, language: 'fr' });
+  assert.match(testMessages[1].content, /Write every question prompt, keyPoint and modelAnswer in French/);
+
+  const gradingMessages = buildGradingMessages(session, 'fr');
+  assert.match(gradingMessages[1].content, /Write every feedback, missing item, overallFeedback, strengths, gaps, nextSteps and tlsAdvice entry in French/);
+});
+
+test('generation helpers forward language and reasoning effort to OpenRouter', async () => {
+  const keywordChat = chatReturning(keywordResponse(KEYWORDS));
+  await generateKeywords({ subject: 'Photosynthesis', count: 15, apiKey: 'k', model: 'm', language: 'fr', reasoningEffort: 'low', chatImpl: keywordChat });
+  assert.equal(keywordChat.calls[0].reasoningEffort, 'low');
+  assert.equal(keywordChat.calls[0].language, undefined);
+  assert.match(keywordChat.calls[0].messages[1].content, /Write every keyword in French/);
+
+  const session = makeSession(4);
+  const testChat = chatReturning(testPayload({ short: 4, long: 2 }));
+  await generateTest({ subject: 'Photosynthesis', session, shortCount: 4, longCount: 2, apiKey: 'k', model: 'm', language: 'fr', reasoningEffort: 'medium', chatImpl: testChat });
+  assert.equal(testChat.calls[0].reasoningEffort, 'medium');
+  assert.match(testChat.calls[0].messages[1].content, /in French/);
+});
+
+test('French grading uses localized fallbacks when the model omits optional fields', () => {
+  const session = attachTest(makeSession(4), { short: 3, long: 1 });
+  const raw = JSON.parse(gradingPayload({ short: 3, long: 1 }));
+  delete raw.overallFeedback;
+  delete raw.strengths;
+  delete raw.gaps;
+  delete raw.nextSteps;
+  delete raw.tlsAdvice;
+  raw.questions[0].feedback = '';
+  const grading = normalizeGrading(session, raw, 1, 'fr');
+  assert.equal(grading.questions[0].feedback, 'Aucun commentaire spécifique n’a été renvoyé pour cette réponse.');
+  assert.match(grading.overallFeedback, /Votre test a été corrigé/);
+  assert.ok(grading.strengths[0].includes('point de rappel'));
+  assert.ok(grading.tlsAdvice.includes('question rouge'));
 });

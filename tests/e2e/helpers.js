@@ -48,7 +48,18 @@ export async function launchExtension({ viewport = { width: 1440, height: 1000 }
         return route.fulfill({
           status: 200,
           contentType: 'application/json',
-          body: JSON.stringify({ data: { label: 'E2E study key', usage: 0.42, limit: 10, is_free_tier: false } }),
+          body: JSON.stringify({
+            data: {
+              label: 'E2E study key',
+              usage: 0.42,
+              usage_daily: 0.05,
+              usage_weekly: 0.12,
+              usage_monthly: 0.42,
+              limit: 10,
+              limit_remaining: 9.58,
+              is_free_tier: false,
+            },
+          }),
         });
       }
       return route.fulfill({
@@ -166,6 +177,8 @@ export async function configureSettings(page, { apiKey = MOCK_KEY, ...overrides 
     await page.waitForSelector('#settings-dialog[open]');
   }
   await page.fill('#setting-api-key', apiKey);
+  if (overrides.language !== undefined) await page.selectOption('#setting-language', overrides.language);
+  if (overrides.reasoningEffort !== undefined) await page.selectOption('#setting-reasoning', overrides.reasoningEffort);
   if (overrides.model !== undefined) await page.fill('#setting-model', overrides.model);
   if (overrides.keywordCount !== undefined) await page.fill('#setting-keyword-count', String(overrides.keywordCount));
   if (overrides.studyMinutes !== undefined) await page.fill('#setting-study-minutes', String(overrides.studyMinutes));
@@ -189,4 +202,30 @@ export async function waitForStudying(page) {
 
 export function keywordCard(page, text) {
   return page.locator('.keyword-card').filter({ has: page.locator('.keyword-text', { hasText: new RegExp(`^${text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`) }) });
+}
+
+
+/** Open the toolbar popup as a normal page (Playwright cannot click the toolbar icon). */
+export async function openPopup(context, extensionId) {
+  const page = await context.newPage();
+  await page.setViewportSize({ width: 392, height: 700 });
+  await page.goto(`chrome-extension://${extensionId}/popup.html`);
+  await page.waitForSelector('.popup-shell');
+  return page;
+}
+
+/** Add a question to a keyword by opening its inline form first. */
+export async function addQuestionToKeyword(page, keyword, text, { green = false } = {}) {
+  await page.waitForTimeout(30);
+  const card = keywordCard(page, keyword);
+  const input = card.locator('[data-role="new-question-input"]');
+  if (!(await input.isVisible())) await card.locator('.add-q-toggle').click();
+  await input.waitFor({ state: 'visible' });
+  await input.fill(text);
+  await input.press('Enter');
+  if (green) {
+    await card.locator('.question').last().locator('.q-status').click();
+    await page.waitForTimeout(30);
+  }
+  return card;
 }

@@ -54,11 +54,12 @@ export function richText(value) {
     .replace(/\n/g, '<br>');
 }
 
-export function formatMinutes(totalMinutes) {
+export function formatMinutes(totalMinutes, language = 'en') {
   const minutes = Math.max(0, Math.round(Number(totalMinutes) || 0));
   if (minutes < 60) return `${minutes} min`;
   const hours = Math.floor(minutes / 60);
   const remainder = minutes % 60;
+  if (language === 'fr') return remainder ? `${hours} h ${remainder}` : `${hours} h`;
   return remainder ? `${hours} hr ${remainder} min` : `${hours} hr`;
 }
 
@@ -67,11 +68,12 @@ export function formatMark(value) {
   return String(Math.round(number * 10) / 10);
 }
 
-export function formatDate(timestamp, options = {}) {
+export function formatDate(timestamp, language = 'en', options = {}) {
   const date = new Date(timestamp);
   if (Number.isNaN(date.getTime())) return '';
+  const locale = language === 'fr' ? 'fr-FR' : 'en-US';
   try {
-    return new Intl.DateTimeFormat(undefined, {
+    return new Intl.DateTimeFormat(locale, {
       year: 'numeric',
       month: 'short',
       day: 'numeric',

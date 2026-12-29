@@ -1,10 +1,12 @@
 import { ALARM_NAMES, APP_NAME, ERROR_KINDS, STAGES, STORAGE_KEYS } from './constants.js';
-import { generateKeywords, generateTest, gradeTest, describeAIError } from './ai.js';
+import { generateKeywords, generateTest, gradeTest, describeAIError, gradeKeyFor } from './ai.js';
 import { validateApiKey } from './openrouter.js';
 import { sanitizeSettings, validateSettingsInput } from './settings.js';
 import { loadValue, saveValue, removeValue } from './storage.js';
 import { buildReportMarkdown } from './report.js';
 import { icon, LOGO_MARK, TRAFFIC_LIGHT } from './icons.js';
+import { fmt, getMessages, normalizeLanguage } from './i18n.js';
+import { settingsFormMarkup, usagePanelMarkup } from './settings-ui.js';
 import {
   formatDate,
   formatMark,
@@ -12,7 +14,6 @@ import {
   debounce,
   escapeHtml,
   normalizeWhitespace,
-  pluralize,
   richText,
   slugify,
 } from './utils.js';
@@ -59,28 +60,15 @@ import {
 
 const app = document.getElementById('app');
 const settingsDialog = document.getElementById('settings-dialog');
-const settingsApiKey = document.getElementById('setting-api-key');
-const settingsModel = document.getElementById('setting-model');
-const settingsKeywordCount = document.getElementById('setting-keyword-count');
-const settingsStudyMinutes = document.getElementById('setting-study-minutes');
-const settingsTestMinutes = document.getElementById('setting-test-minutes');
-const settingsShortCount = document.getElementById('setting-short-count');
-const settingsLongCount = document.getElementById('setting-long-count');
-const settingsKeyStatus = document.getElementById('settings-key-status');
-const settingsError = document.getElementById('settings-error');
-const settingsNotice = document.getElementById('settings-notice');
-const toggleKeyButton = document.getElementById('toggle-key-btn');
-const testKeyButton = document.getElementById('test-key-btn');
 const confirmDialog = document.getElementById('confirm-dialog');
 const confirmTitle = document.getElementById('confirm-title');
 const confirmMessage = document.getElementById('confirm-message');
 const confirmCancel = document.getElementById('confirm-cancel');
 const confirmOk = document.getElementById('confirm-ok');
 const moveDialog = document.getElementById('move-dialog');
-const moveTitle = document.getElementById('move-title');
-const moveSubtitle = document.getElementById('move-subtitle');
-const moveOptions = document.getElementById('move-options');
 const toastRegion = document.getElementById('toast-region');
+
+const byId = (id) => document.getElementById(id);
 
 /* -------------------------------------------------------------------------- */
 /*                                   State                                    */
@@ -102,30 +90,53 @@ const state = {
   confirmResolver: null,
   loaderTimer: null,
   testingConnection: false,
-  moveKeywordId: null,
+  openQuestionFor: null,
+  lastStartRequestId: null,
+  usage: { status: 'empty', data: null, key: '', error: '', updatedAt: null, refreshing: false },
+  usageToken: 0,
 };
 
-const SUBJECT_SUGGESTIONS = ['Photosynthesis', 'The French Revolution', 'Neural networks', 'Organic chemistry', 'Macroeconomics'];
+/* -------------------------------------------------------------------------- */
+/*                              Language helpers                              */
+/* -------------------------------------------------------------------------- */
 
-const LOADER_MESSAGES = {
-  keywords: [
-    'Scanning the subject for its biggest pillars…',
-    'Choosing high-yield keywords and cutting filler…',
-    'Shuffling the list out of order…',
-  ],
-  test: [
-    'Reviewing your keywords, chunks, and inquiry notes…',
-    'Writing short-answer questions…',
-    'Drafting long-answer prompts that connect ideas…',
-    'Checking the mark scheme…',
-  ],
-  grading: [
-    'Reading your answers…',
-    'Checking key points against the mark scheme…',
-    'Awarding partial credit where it is earned…',
-    'Writing feedback and your next TLS loop…',
-  ],
-};
+function lang() {
+  return normalizeLanguage(state.settings.language);
+}
+
+function messages() {
+  return getMessages(lang());
+}
+
+function countQuestions(m, count) {
+  return fmt(count === 1 ? m.study.stats.questionsOne : m.study.stats.questions, { count });
+}
+
+function countChunks(m, count) {
+  return fmt(count === 1 ? m.study.stats.chunksOne : m.study.stats.chunks, { count });
+}
+
+function countKeywords(m, count) {
+  return fmt(count === 1 ? m.study.countKeywordOne : m.study.countKeywords, { count });
+}
+
+function countAnswered(m, count) {
+  return fmt(count === 1 ? m.study.stats.answeredOne : m.study.stats.answered, { count });
+}
+
+function formatMinutesLocal(minutes) {
+  return formatMinutes(minutes, lang());
+}
+
+function languageLabelForLoader() {
+  return lang() === 'fr' ? 'français' : 'English';
+}
+
+function applyDocumentLanguage() {
+  document.documentElement.lang = lang();
+  const skip = document.querySelector('.skip-link');
+  if (skip) skip.textContent = messages().common.skipToContent;
+}
 
 /* -------------------------------------------------------------------------- */
 /*                                 Persistence                                */
@@ -221,20 +232,20 @@ function brandMarkup() {
   return `<span class="brand">${LOGO_MARK}<span class="brand-text">${APP_NAME}</span></span>`;
 }
 
-function renderSimpleNav() {
+function renderSimpleNav(m) {
   return `<header class="landing-nav container">
-    <a class="brand-link" href="app.html" data-action="nav-home" aria-label="${APP_NAME} home">${brandMarkup()}</a>
+    <a class="brand-link" href="app.html" data-action="nav-home" aria-label="${APP_NAME}">${brandMarkup()}</a>
     <div class="nav-actions">
-      <button type="button" class="icon-btn" data-action="open-settings" aria-label="Open settings" title="Settings">${icon('gear', { size: 18 })}</button>
+      <button type="button" class="icon-btn" data-action="open-settings" aria-label="${escapeHtml(m.common.openSettings)}" title="${escapeHtml(m.common.settings)}">${icon('gear', { size: 18 })}</button>
     </div>
   </header>`;
 }
 
-function renderLoaderPage({ eyebrow, title, messages, hint, cancelAction = '' }) {
+function renderLoaderPage({ eyebrow, title, messages: loaderMessages, hint, cancelAction = '' }) {
   stopLoaderRotation();
-  const firstMessage = messages[0] ?? '';
+  const firstMessage = loaderMessages[0] ?? '';
   app.innerHTML = `<div class="simple-page">
-    ${renderSimpleNav()}
+    ${renderSimpleNav(messages())}
     <main class="loading-page" aria-busy="true">
       <div class="loader-orbit" aria-hidden="true">
         <span class="orbit-dot red"></span>
@@ -249,10 +260,10 @@ function renderLoaderPage({ eyebrow, title, messages, hint, cancelAction = '' })
       ${cancelAction}
     </main>
   </div>`;
-  startLoaderRotation(messages);
+  startLoaderRotation(loaderMessages);
 }
 
-function startLoaderRotation(messages) {
+function startLoaderRotation(loaderMessages) {
   stopLoaderRotation();
   let index = 0;
   state.loaderTimer = setInterval(() => {
@@ -261,10 +272,9 @@ function startLoaderRotation(messages) {
       stopLoaderRotation();
       return;
     }
-    index = (index + 1) % messages.length;
-    target.textContent = messages[index];
+    index = (index + 1) % loaderMessages.length;
+    target.textContent = loaderMessages[index];
     target.classList.remove('is-swapping');
-    // Trigger the CSS animation again.
     void target.offsetWidth;
     target.classList.add('is-swapping');
   }, 3000);
@@ -284,16 +294,18 @@ function stopLoaderRotation() {
 function renderSetup() {
   stopLoaderRotation();
   state.session = null;
+  state.openQuestionFor = null;
+  const m = messages();
   const settings = state.settings;
   const hasKey = Boolean(settings.apiKey);
-  const suggestions = SUBJECT_SUGGESTIONS.map(
-    (subject) => `<button type="button" class="chip" data-action="use-suggestion" data-subject="${escapeHtml(subject)}">${escapeHtml(subject)}</button>`,
-  ).join('');
+  const suggestions = m.setup.suggestions
+    .map((subject) => `<button type="button" class="chip" data-action="use-suggestion" data-subject="${escapeHtml(subject)}">${escapeHtml(subject)}</button>`)
+    .join('');
   const specChips = [
-    `${settings.keywordCount} keywords`,
-    `${formatMinutes(settings.studyMinutes)} sprint`,
-    `${settings.shortCount} short + ${settings.longCount} long answers`,
-    `${formatMinutes(settings.testMinutes)} test`,
+    fmt(m.setup.specKeywords, { count: settings.keywordCount }),
+    fmt(m.setup.specSprint, { time: formatMinutesLocal(settings.studyMinutes) }),
+    fmt(m.setup.specAnswers, { short: settings.shortCount, long: settings.longCount }),
+    fmt(m.setup.specTest, { time: formatMinutesLocal(settings.testMinutes) }),
   ]
     .map((label) => `<span class="spec-chip">${escapeHtml(label)}</span>`)
     .join('');
@@ -301,49 +313,75 @@ function renderSetup() {
   const apiBanner = hasKey
     ? `<div class="api-banner is-ready">
         <span class="api-banner-icon">${icon('check', { size: 16 })}</span>
-        <div class="api-banner-copy"><strong>OpenRouter is connected</strong><span>Using <code>${escapeHtml(settings.model)}</code> · key saved locally in this browser</span></div>
-        <button type="button" class="btn btn-ghost btn-sm" data-action="open-settings">Settings</button>
+        <div class="api-banner-copy"><strong>${escapeHtml(m.setup.apiReadyTitle)}</strong><span>${fmt(m.setup.apiReadyBody, { model: `<code>${escapeHtml(settings.model)}</code>` })}</span></div>
+        <button type="button" class="btn btn-ghost btn-sm" data-action="open-settings">${escapeHtml(m.common.settings)}</button>
       </div>`
     : `<div class="api-banner is-missing">
         <span class="api-banner-icon">${icon('lock', { size: 16 })}</span>
-        <div class="api-banner-copy"><strong>One step before your first sprint</strong><span>Add an OpenRouter API key. It stays in this browser and is only sent to OpenRouter.</span></div>
-        <button type="button" class="btn btn-primary btn-sm" data-action="open-settings">Connect OpenRouter ${icon('arrowRight', { size: 15 })}</button>
+        <div class="api-banner-copy"><strong>${escapeHtml(m.setup.apiMissingTitle)}</strong><span>${escapeHtml(m.setup.apiMissingBody)}</span></div>
+        <button type="button" class="btn btn-primary btn-sm" data-action="open-settings">${escapeHtml(m.setup.connect)} ${icon('arrowRight', { size: 15 })}</button>
       </div>`;
 
   const errorBox = state.setupError
     ? `<div class="setup-error" role="alert">
         <span class="setup-error-icon">${icon('sparkles', { size: 18 })}</span>
-        <div class="setup-error-copy"><strong>Couldn't build your blindmap</strong><p>${escapeHtml(state.setupError.message)}</p></div>
+        <div class="setup-error-copy"><strong>${escapeHtml(m.setup.errorTitle)}</strong><p>${escapeHtml(state.setupError.message)}</p></div>
         <div class="setup-error-actions">
-          <button type="button" class="btn btn-primary btn-sm" data-action="retry-start">Retry</button>
-          ${state.setupError.showSettings ? `<button type="button" class="btn btn-ghost btn-sm" data-action="open-settings">Open settings</button>` : ''}
+          <button type="button" class="btn btn-primary btn-sm" data-action="retry-start">${escapeHtml(m.setup.errorRetry)}</button>
+          ${state.setupError.showSettings ? `<button type="button" class="btn btn-ghost btn-sm" data-action="open-settings">${escapeHtml(m.setup.errorOpenSettings)}</button>` : ''}
         </div>
       </div>`
     : '';
+
+  const stepIcons = [icon('sparkles', { size: 19 }), icon('move', { size: 19 }), icon('clock', { size: 19 })];
+  const stepVisuals = [
+    `<div class="step-visual step-visual-keywords">${m.setup.stepKeywords.map((word) => `<span>${escapeHtml(word)}</span>`).join('')}</div>`,
+    `<div class="step-visual step-visual-lights">
+      <div class="mini-question is-red"><i></i>${escapeHtml(m.setup.stepQuestionRed)}</div>
+      <div class="mini-question is-green"><i>${icon('check', { size: 11 })}</i>${escapeHtml(m.setup.stepQuestionGreen)}</div>
+    </div>`,
+    `<div class="step-visual step-visual-score">
+      <span class="mini-score-ring">82%</span>
+      <div><strong>${escapeHtml(m.setup.stepScoreLabel)}</strong><small>${escapeHtml(m.setup.stepScoreNote)}</small></div>
+    </div>`,
+  ];
+  const stepsMarkup = m.setup.steps
+    .map(
+      (step, index) => `<article class="step-card">
+        <div class="step-top"><span class="step-number">0${index + 1}</span><span class="step-icon ${index === 1 ? 'red' : index === 2 ? 'amber' : ''}">${stepIcons[index]}</span></div>
+        <h3>${escapeHtml(step.title)}</h3>
+        <p>${escapeHtml(step.body)}</p>
+        ${stepVisuals[index]}
+      </article>`,
+    )
+    .join('');
+
+  const ahmniLink = `<a href="https://www.youtube.com/watch?v=Mgk0I6o5UG0" target="_blank" rel="noreferrer">${escapeHtml(m.setup.methodAhmni)}</a>`;
+  const methodLink = `<a href="https://github.com/Pogatory/blindmap-helper#the-method" target="_blank" rel="noreferrer">${escapeHtml(m.setup.methodLink)}</a>`;
 
   app.innerHTML = `<div class="setup-page">
     <header class="landing-nav container">
       <span class="brand-link">${brandMarkup()}</span>
       <div class="nav-actions">
-        <span class="nav-status ${hasKey ? 'is-on' : ''}"><i></i>${hasKey ? 'OpenRouter ready' : 'Key needed'}</span>
-        <button type="button" class="icon-btn" data-action="open-settings" aria-label="Open settings" title="Settings">${icon('gear', { size: 18 })}</button>
+        <span class="nav-status ${hasKey ? 'is-on' : ''}"><i></i>${escapeHtml(hasKey ? m.setup.apiReadyTitle : m.setup.apiMissingTitle)}</span>
+        <button type="button" class="icon-btn" data-action="open-settings" aria-label="${escapeHtml(m.common.openSettings)}" title="${escapeHtml(m.common.settings)}">${icon('gear', { size: 18 })}</button>
       </div>
     </header>
 
     <main class="landing">
       <section class="hero container">
         <div class="hero-copy">
-          <p class="eyebrow"><span class="pulse-dot"></span> INQUIRY-BASED · TIMED · ACTIVE RECALL</p>
-          <h1>Turn a subject into a <em>blindmap</em> you can actually use.</h1>
-          <p class="hero-sub">A focused study sprint built on the Traffic Light System: ask in red, resolve in green, chunk what connects, then prove you know it under the clock.</p>
+          <p class="eyebrow"><span class="pulse-dot"></span> ${escapeHtml(m.setup.eyebrow)}</p>
+          <h1>${escapeHtml(m.setup.heroA)} <em>${escapeHtml(m.setup.heroEm)}</em> ${escapeHtml(m.setup.heroB)}</h1>
+          <p class="hero-sub">${escapeHtml(m.setup.heroSub)}</p>
 
           <form id="start-form" class="start-card" novalidate>
-            <label for="subject">What are you studying?</label>
+            <label for="subject">${escapeHtml(m.setup.subjectLabel)}</label>
             <div class="subject-row">
-              <input id="subject" name="subject" type="text" value="${escapeHtml(state.draftSubject)}" placeholder="e.g. Photosynthesis, French Revolution" autocomplete="off" maxlength="120" aria-describedby="subject-hint" />
-              <button type="submit" class="btn btn-primary btn-lg" ${state.starting ? 'disabled' : ''}>Start blindmap ${icon('arrowRight', { size: 18 })}</button>
+              <input id="subject" name="subject" type="text" value="${escapeHtml(state.draftSubject)}" placeholder="${escapeHtml(m.setup.subjectPlaceholder)}" autocomplete="off" maxlength="120" aria-describedby="subject-hint" />
+              <button type="submit" class="btn btn-primary btn-lg" ${state.starting ? 'disabled' : ''}>${escapeHtml(m.setup.start)} ${icon('arrowRight', { size: 18 })}</button>
             </div>
-            <div class="suggestion-row"><span>Try</span>${suggestions}</div>
+            <div class="suggestion-row"><span>${escapeHtml(m.setup.tryLabel)}</span>${suggestions}</div>
             <div class="start-specs" id="subject-hint">${specChips}</div>
           </form>
           ${errorBox}
@@ -354,86 +392,57 @@ function renderSetup() {
           <div class="preview-board">
             <div class="preview-card">
               <div class="preview-card-head">
-                <span class="preview-tag">BLINDMAP · ${settings.keywordCount} KEYWORDS</span>
+                <span class="preview-tag">${escapeHtml(fmt(m.setup.previewTag, { count: settings.keywordCount }))}</span>
                 <span class="preview-timer">${icon('clock', { size: 13 })} ${formatClock(settings.studyMinutes * 60_000)}</span>
               </div>
-              <div class="preview-keyword">Chlorophyll</div>
-              <div class="preview-line is-red"><i></i><span>Why is chlorophyll green if it drives photosynthesis?</span></div>
-              <div class="preview-line is-green"><i>${icon('check', { size: 11 })}</i><span>How do accessory pigments support light capture?</span></div>
-              <div class="preview-keyword small">Calvin cycle</div>
-              <div class="preview-line is-red"><i></i><span>Where does the ATP and NADPH come from?</span></div>
+              <div class="preview-keyword">${escapeHtml(m.setup.previewKeyword1)}</div>
+              <div class="preview-line is-red"><i></i><span>${escapeHtml(m.setup.previewQuestion1)}</span></div>
+              <div class="preview-line is-green"><i>${icon('check', { size: 11 })}</i><span>${escapeHtml(m.setup.previewQuestion2)}</span></div>
+              <div class="preview-keyword small">${escapeHtml(m.setup.previewKeyword2)}</div>
+              <div class="preview-line is-red"><i></i><span>${escapeHtml(m.setup.previewQuestion3)}</span></div>
               <div class="preview-divider"></div>
               <div class="preview-chunks">
-                <span class="chunk-pill">Light capture</span>
-                <span class="chunk-pill is-green">Calvin cycle</span>
-                <span class="chunk-pill is-add">+ chunk</span>
+                <span class="chunk-pill">${escapeHtml(m.setup.previewChunk1)}</span>
+                <span class="chunk-pill is-green">${escapeHtml(m.setup.previewChunk2)}</span>
+                <span class="chunk-pill is-add">${escapeHtml(m.setup.previewChunkAdd)}</span>
               </div>
             </div>
             <div class="preview-sticker">
               <span class="mini-lights"><i class="red"></i><i class="amber"></i><i class="green"></i></span>
-              <span><strong>Traffic-light notes</strong><small>Ask in red. Mark answers green.</small></span>
+              <span><strong>${escapeHtml(m.setup.previewStickerTitle)}</strong><small>${escapeHtml(m.setup.previewStickerSub)}</small></span>
             </div>
-            <div class="preview-float">${icon('move', { size: 14 })} Drag to chunk</div>
+            <div class="preview-float">${icon('move', { size: 14 })} ${escapeHtml(m.setup.previewFloat)}</div>
           </div>
         </div>
       </section>
 
       <section class="how container" aria-labelledby="how-title">
         <div class="section-intro">
-          <p class="eyebrow">THE 3-PHASE LOOP</p>
-          <h2 id="how-title">Less highlighting. More thinking.</h2>
-          <p>Every session moves from curiosity to structure to retrieval — the same red → green → red loop that makes inquiry-based study stick.</p>
+          <p class="eyebrow">${escapeHtml(m.setup.howEyebrow)}</p>
+          <h2 id="how-title">${escapeHtml(m.setup.howTitle)}</h2>
+          <p>${escapeHtml(m.setup.howSub)}</p>
         </div>
-        <div class="how-grid">
-          <article class="step-card">
-            <div class="step-top"><span class="step-number">01</span><span class="step-icon">${icon('sparkles', { size: 19 })}</span></div>
-            <h3>Set the blindmap</h3>
-            <p>Name a subject. The AI returns its most central keywords in random order, so you build the structure instead of borrowing someone else's.</p>
-            <div class="step-visual step-visual-keywords">
-              <span>Chlorophyll</span><span>Photolysis</span><span>Calvin cycle</span><span>Rubisco</span>
-            </div>
-          </article>
-          <article class="step-card">
-            <div class="step-top"><span class="step-number">02</span><span class="step-icon red">${icon('move', { size: 19 })}</span></div>
-            <h3>Work the traffic lights</h3>
-            <p>Write your questions in red under each keyword. Turn one green once you can answer it in your own words, and drag keywords into chunks as connections appear.</p>
-            <div class="step-visual step-visual-lights">
-              <div class="mini-question is-red"><i></i>Why is chlorophyll green?</div>
-              <div class="mini-question is-green"><i>${icon('check', { size: 11 })}</i>How do pigments broaden absorption?</div>
-            </div>
-          </article>
-          <article class="step-card">
-            <div class="step-top"><span class="step-number">03</span><span class="step-icon amber">${icon('clock', { size: 19 })}</span></div>
-            <h3>Retrieve under pressure</h3>
-            <p>When the sprint ends, the AI writes a short-answer and long-answer test. You get a strict time limit, rubric-based marks, and feedback for the next loop.</p>
-            <div class="step-visual step-visual-score">
-              <span class="mini-score-ring">82%</span>
-              <div><strong>Strong</strong><small>Feedback names what to fix next.</small></div>
-            </div>
-          </article>
-        </div>
+        <div class="how-grid">${stepsMarkup}</div>
         <div class="method-note">
           <span class="method-badge">TLS</span>
-          <p><strong>Built on Justin Sung's Traffic Light System.</strong> Red means ask; green means answered and condensed; then return to red with better questions. The timed, immediate-retrieval format is inspired by Ahmni's <a href="https://www.youtube.com/watch?v=Mgk0I6o5UG0" target="_blank" rel="noreferrer">High Intensity Mindmap Training</a>. <a href="https://github.com/Pogatory/blindmap-helper#the-method" target="_blank" rel="noreferrer">How the method maps to the app</a>.</p>
+          <p>${fmt(m.setup.methodNote, { ahmni: ahmniLink, method: methodLink })}</p>
         </div>
       </section>
     </main>
 
     <footer class="landing-footer container">
-      <span>${icon('lock', { size: 14 })} Private by design — notes stay in this browser; AI requests go straight to OpenRouter.</span>
-      <span>Not affiliated with Justin Sung, iCanStudy, or Ahmni.</span>
+      <span>${icon('lock', { size: 14 })} ${escapeHtml(m.setup.footerPrivacy)}</span>
+      <span>${escapeHtml(m.setup.footerDisclaimer)}</span>
     </footer>
   </div>`;
 
-  document.title = `${APP_NAME} — Turn a subject into a blindmap`;
+  document.title = m.setup.docTitle;
   updateStartButtonState();
 }
 
 function updateStartButtonState() {
   const button = app.querySelector('#start-form button[type="submit"]');
-  if (button) {
-    button.disabled = state.starting;
-  }
+  if (button) button.disabled = state.starting;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -441,6 +450,7 @@ function updateStartButtonState() {
 /* -------------------------------------------------------------------------- */
 
 async function startSession(subjectInput) {
+  const m = messages();
   const subject = normalizeWhitespace(subjectInput).slice(0, 120);
   if (!subject) {
     const input = document.getElementById('subject');
@@ -449,14 +459,15 @@ async function startSession(subjectInput) {
       input.classList.add('has-error');
       setTimeout(() => input.classList.remove('has-error'), 1600);
     }
-    showToast('Enter a subject to start your blindmap.');
+    showToast(m.toasts.enterSubject);
     return;
   }
   if (!state.settings.apiKey) {
     state.draftSubject = subject;
     await persistDraftNow();
     state.pendingStart = true;
-    openSettings({ focusKey: true, notice: 'Add your OpenRouter API key to start this session. Your subject is saved.' });
+    if (!app.querySelector('.setup-page')) renderSetup();
+    openSettings({ focusKey: true, notice: messages().settings.noticePending });
     return;
   }
   if (state.starting) return;
@@ -467,14 +478,15 @@ async function startSession(subjectInput) {
   state.draftSubject = subject;
   persistDraftSoon();
   const count = state.settings.keywordCount;
+  const lm = messages().loaders;
   renderLoaderPage({
-    eyebrow: 'BUILDING YOUR BLINDMAP',
+    eyebrow: lm.keywords.eyebrow,
     title: subject,
-    messages: LOADER_MESSAGES.keywords,
-    hint: `The ${formatMinutes(state.settings.studyMinutes)} timer starts as soon as your ${count} keywords are ready.`,
-    cancelAction: `<button type="button" class="btn btn-ghost" data-action="cancel-start">${icon('close', { size: 16 })} Cancel</button>`,
+    messages: lm.keywords.messages,
+    hint: fmt(lm.keywords.hint, { time: formatMinutesLocal(state.settings.studyMinutes), count }),
+    cancelAction: `<button type="button" class="btn btn-ghost" data-action="cancel-start">${icon('close', { size: 16 })} ${escapeHtml(lm.cancel)}</button>`,
   });
-  document.title = `Building blindmap… — ${APP_NAME}`;
+  document.title = lm.keywords.title;
 
   try {
     const keywords = await generateKeywords({
@@ -482,20 +494,21 @@ async function startSession(subjectInput) {
       count,
       apiKey: state.settings.apiKey,
       model: state.settings.model,
+      language: lang(),
+      reasoningEffort: state.settings.reasoningEffort,
     });
     if (token !== state.startToken) return;
     state.session = createSession({ subject, settings: state.settings, keywords, now: Date.now() });
     state.setupError = null;
+    state.openQuestionFor = null;
     await persistSessionNow();
+    persistDraftSoon.cancel();
     await removeValue(STORAGE_KEYS.draftSubject);
     await syncAlarms();
     renderStudy();
   } catch (error) {
     if (token !== state.startToken) return;
-    state.setupError = {
-      message: describeAIError(error),
-      showSettings: true,
-    };
+    state.setupError = { message: describeAIError(error, lang()), showSettings: true };
     renderSetup();
     const errorBox = app.querySelector('.setup-error');
     if (errorBox) errorBox.scrollIntoView({ block: 'nearest' });
@@ -509,39 +522,41 @@ async function startSession(subjectInput) {
 /* -------------------------------------------------------------------------- */
 
 function timerBarMarkup(phase) {
+  const m = messages();
+  const t = m.timer;
   const session = state.session;
   const timer = phase === 'study' ? session.studyTimer : session.testTimer;
   const paused = phase === 'study' && timer?.status === 'paused';
-  const phaseLabel = phase === 'study' ? (paused ? 'Paused' : 'Study sprint') : 'Retrieval test';
-  const timeLabel = phase === 'study' ? (paused ? 'Study timer paused' : 'Time left') : 'Test time left';
+  const phaseLabel = phase === 'study' ? (paused ? t.paused : t.studySprint) : t.retrievalTest;
+  const timeLabel = phase === 'study' ? (paused ? t.studyTimerPaused : t.timeLeft) : t.testTimeLeft;
 
   const actions =
     phase === 'study'
-      ? `<button type="button" class="btn btn-ghost btn-compact" data-action="toggle-pause" aria-label="${paused ? 'Resume study timer' : 'Pause study timer'}" title="${paused ? 'Resume study timer' : 'Pause study timer'}">
-            ${icon(paused ? 'play' : 'pause', { size: 15 })}<span data-pause-label>${paused ? 'Resume' : 'Pause'}</span>
+      ? `<button type="button" class="btn btn-ghost btn-compact" data-action="toggle-pause" aria-label="${escapeHtml(paused ? t.resumeAria : t.pauseAria)}" title="${escapeHtml(paused ? t.resumeAria : t.pauseAria)}">
+            ${icon(paused ? 'play' : 'pause', { size: 14 })}<span data-pause-label>${escapeHtml(paused ? t.resume : t.pause)}</span>
           </button>
-          <button type="button" class="btn btn-ghost btn-compact" data-action="finish-study" aria-label="Finish study sprint early and build the test" title="Finish the study sprint early and build the test">
-            ${icon('check', { size: 15 })}<span>Finish<span class="hide-xs"> early</span></span>
+          <button type="button" class="btn btn-ghost btn-compact" data-action="finish-study" aria-label="${escapeHtml(t.finishAria)}" title="${escapeHtml(t.finishAria)}">
+            ${icon('check', { size: 14 })}<span>${escapeHtml(t.finish)}</span>
           </button>`
-      : `<button type="button" class="btn btn-primary btn-compact" data-action="submit-test" aria-label="Submit test for grading" title="Submit test for grading">Submit test</button>`;
+      : `<button type="button" class="btn btn-primary btn-compact" data-action="submit-test" aria-label="${escapeHtml(t.submitAria)}" title="${escapeHtml(t.submitAria)}">${escapeHtml(t.submitTest)}</button>`;
 
   return `<header class="timer-bar" data-timer-bar="${phase}" data-phase="${phase}">
     <div class="timer-inner container-wide">
       <div class="timer-brand">
         ${LOGO_MARK}
         <span class="brand-name">${APP_NAME}</span>
-        <span class="phase-chip" data-phase-chip>${phaseLabel}</span>
+        <span class="phase-chip" data-phase-chip>${escapeHtml(phaseLabel)}</span>
       </div>
       <div class="timer-center">
-        <span class="timer-label" data-timer-label>${timeLabel}</span>
-        <span class="timer-clock" data-timer-display role="timer" aria-label="Time remaining">${formatClock(remainingMs(timer, Date.now()))}</span>
-        <div class="timer-track" role="progressbar" aria-label="Time remaining" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100" data-timer-track>
+        <span class="timer-label" data-timer-label>${escapeHtml(timeLabel)}</span>
+        <span class="timer-clock" data-timer-display role="timer" aria-label="${escapeHtml(t.timeRemaining)}">${formatClock(remainingMs(timer, Date.now()))}</span>
+        <div class="timer-track" role="progressbar" aria-label="${escapeHtml(t.timeRemaining)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100" data-timer-track>
           <div class="timer-fill" data-timer-fill></div>
         </div>
       </div>
       <div class="timer-actions">
         ${actions}
-        <button type="button" class="icon-btn" data-action="open-settings" aria-label="Open settings" title="Settings">${icon('gear', { size: 18 })}</button>
+        <button type="button" class="icon-btn" data-action="open-settings" aria-label="${escapeHtml(m.common.openSettings)}" title="${escapeHtml(m.common.settings)}">${icon('gear', { size: 18 })}</button>
       </div>
     </div>
   </header>`;
@@ -550,6 +565,8 @@ function timerBarMarkup(phase) {
 function updateTimerBar(phase, timer, now = Date.now()) {
   const bar = app.querySelector('[data-timer-bar]');
   if (!bar || bar.dataset.timerBar !== phase || !timer) return;
+  const m = messages();
+  const t = m.timer;
   const remaining = remainingMs(timer, now);
   const clock = formatClock(remaining);
   const display = bar.querySelector('[data-timer-display]');
@@ -560,7 +577,6 @@ function updateTimerBar(phase, timer, now = Date.now()) {
   bar.classList.toggle('is-danger', urgency === 'danger');
   bar.classList.toggle('is-paused', timer.status === 'paused');
 
-  // The bar drains as time is used: full at the start, empty at 00:00.
   const remainingFraction = 1 - timerProgress(timer, now);
   const fill = bar.querySelector('[data-timer-fill]');
   if (fill) {
@@ -573,24 +589,24 @@ function updateTimerBar(phase, timer, now = Date.now()) {
   const isStudy = phase === 'study';
   const paused = isStudy && timer.status === 'paused';
   const chip = bar.querySelector('[data-phase-chip]');
-  if (chip) chip.textContent = isStudy ? (paused ? 'Paused' : 'Study sprint') : 'Retrieval test';
+  if (chip) chip.textContent = isStudy ? (paused ? t.paused : t.studySprint) : t.retrievalTest;
   const label = bar.querySelector('[data-timer-label]');
-  if (label) label.textContent = isStudy ? (paused ? 'Study timer paused' : 'Time left') : 'Test time left';
+  if (label) label.textContent = isStudy ? (paused ? t.studyTimerPaused : t.timeLeft) : t.testTimeLeft;
 
   let title;
-  if (isStudy) title = `${clock} · ${paused ? 'Paused' : 'Study'} — ${APP_NAME}`;
-  else title = `${clock} · Retrieval test — ${APP_NAME}`;
-  if (phase === 'study' && paused) title = `Paused · ${clock} — ${APP_NAME}`;
+  if (isStudy) title = paused ? fmt(t.docPaused, { clock }) : fmt(t.docStudy, { clock });
+  else title = fmt(t.docTest, { clock });
   if (document.title !== title) document.title = title;
 }
 
 function updatePauseButton(timer) {
   const button = app.querySelector('[data-action="toggle-pause"]');
   if (!button) return;
+  const t = messages().timer;
   const paused = timer?.status === 'paused';
-  button.setAttribute('aria-label', paused ? 'Resume study timer' : 'Pause study timer');
-  button.title = paused ? 'Resume study timer' : 'Pause study timer';
-  button.innerHTML = `${icon(paused ? 'play' : 'pause', { size: 15 })}<span data-pause-label>${paused ? 'Resume' : 'Pause'}</span>`;
+  button.setAttribute('aria-label', paused ? t.resumeAria : t.pauseAria);
+  button.title = paused ? t.resumeAria : t.pauseAria;
+  button.innerHTML = `${icon(paused ? 'play' : 'pause', { size: 14 })}<span data-pause-label>${escapeHtml(paused ? t.resume : t.pause)}</span>`;
 }
 
 function tick() {
@@ -632,27 +648,24 @@ async function togglePause() {
 
   if (timer.status === 'running') {
     const paused = pauseTimer(timer, now);
-    if (paused.status === 'expired') {
-      // Let the ticker pick up expiry on the next frame.
-      return;
-    }
+    if (paused.status === 'expired') return;
     session.studyTimer = paused;
+    state.openQuestionFor = null;
     updateTimerBar('study', session.studyTimer, now);
     updatePauseButton(session.studyTimer);
     await persistSessionNow();
     await syncAlarms();
-    showToast('Timer paused');
+    showToast(messages().toasts.timerPaused);
     return;
   }
 
   if (timer.status === 'paused') {
-    const resumed = resumeTimer(timer, now);
-    session.studyTimer = resumed;
+    session.studyTimer = resumeTimer(timer, now);
     updateTimerBar('study', session.studyTimer, now);
     updatePauseButton(session.studyTimer);
     await persistSessionNow();
     await syncAlarms();
-    showToast('Timer resumed');
+    showToast(messages().toasts.timerResumed);
   }
 }
 
@@ -662,6 +675,7 @@ async function togglePause() {
 
 function renderStudy() {
   stopLoaderRotation();
+  const m = messages();
   const session = state.session;
   const stats = getStats(session);
   app.innerHTML = `<div class="workspace study-view">
@@ -669,30 +683,30 @@ function renderStudy() {
     <main class="study-main container-wide">
       <header class="study-heading">
         <div class="study-heading-copy">
-          <p class="eyebrow">BLINDMAP · TRAFFIC LIGHT SYSTEM</p>
+          <p class="eyebrow">${escapeHtml(m.study.eyebrow)}</p>
           <h1 class="subject-title">${escapeHtml(session.subject)}</h1>
         </div>
         <div class="study-heading-side">
-          <div class="study-stats" aria-label="Session progress">
-            <span class="stat-pill"><strong data-stat="questions">${stats.questionCount}</strong> questions</span>
-            <span class="stat-pill"><strong data-stat="answered">${stats.answeredCount}</strong> answered</span>
-            <span class="stat-pill"><strong data-stat="chunks">${stats.chunkCount}</strong> chunks</span>
+          <div class="study-stats" aria-label="${escapeHtml(m.study.eyebrow)}">
+            <span class="stat-pill" data-stat-pill="questions">${escapeHtml(countQuestions(m, stats.questionCount))}</span>
+            <span class="stat-pill" data-stat-pill="answered">${escapeHtml(countAnswered(m, stats.answeredCount))}</span>
+            <span class="stat-pill" data-stat-pill="chunks">${escapeHtml(countChunks(m, stats.chunkCount))}</span>
           </div>
-          <button type="button" class="btn btn-quiet btn-sm" data-action="new-session">Start over</button>
+          <button type="button" class="btn btn-quiet btn-sm" data-action="new-session">${escapeHtml(m.common.startOver)}</button>
         </div>
       </header>
 
-      <div class="tls-legend" aria-label="How to use the traffic light system">
-        <span class="legend-item"><i class="legend-dot red"></i><span><strong>Red:</strong> ask what you're curious about below a keyword</span></span>
-        <span class="legend-item"><i class="legend-dot green"></i><span><strong>Green:</strong> mark it once you've answered &amp; condensed it</span></span>
-        <span class="legend-item"><i class="legend-grip">${icon('grip', { size: 15 })}</i><span><strong>Move:</strong> drag keywords into chunks as links emerge</span></span>
+      <div class="tls-legend" aria-label="${escapeHtml(m.study.eyebrow)}">
+        <span class="legend-item"><i class="legend-dot red"></i><span><strong>${escapeHtml(m.study.legendRedLabel)}</strong> ${escapeHtml(m.study.legendRed)}</span></span>
+        <span class="legend-item"><i class="legend-dot green"></i><span><strong>${escapeHtml(m.study.legendGreenLabel)}</strong> ${escapeHtml(m.study.legendGreen)}</span></span>
+        <span class="legend-item"><i class="legend-grip">${icon('grip', { size: 14 })}</i><span><strong>${escapeHtml(m.study.legendMoveLabel)}</strong> ${escapeHtml(m.study.legendMove)}</span></span>
       </div>
 
       <div class="study-layout ${stats.chunkCount < 2 ? 'has-coach' : ''}">
-        <div class="board" data-board aria-label="Blindmap keyword board">
+        <div class="board" data-board aria-label="${escapeHtml(m.study.eyebrow)}">
           ${renderBoardMarkup()}
         </div>
-        ${renderCoachRail(stats)}
+        ${renderCoachRail(stats, m)}
       </div>
     </main>
   </div>`;
@@ -701,44 +715,38 @@ function renderStudy() {
   autoGrowAll();
 }
 
-function coachNoteFor(stats) {
+function coachNoteFor(stats, m) {
+  const c = m.study.coach;
   const rate = stats.questionCount > 0 ? stats.answeredCount / stats.questionCount : 0;
-  if (stats.questionCount === 0) return 'No questions yet. Start with one thing you are genuinely curious about.';
-  if (rate === 0) return 'Questions are on the board. Chase answers, then turn each one green.';
-  if (rate < 0.5) return 'Keep switching: answer a red question, then look for a link to chunk.';
-  if (stats.chunkCount === 0) return 'Good answering pace. Move connected keywords into chunks to build structure.';
-  return 'Strong loop. Revisit your open red questions and sharpen them with what you have learned.';
+  if (stats.questionCount === 0) return c.noteEmpty;
+  if (rate === 0) return c.noteNoAnswers;
+  if (rate < 0.5) return c.noteSomeAnswers;
+  if (stats.chunkCount === 0) return c.noteNoChunks;
+  return c.noteStrong;
 }
 
-function renderCoachRail(stats) {
+function renderCoachRail(stats, m) {
+  const c = m.study.coach;
   const rate = stats.questionCount > 0 ? Math.round((stats.answeredCount / stats.questionCount) * 100) : 0;
-  return `<aside class="study-coach" aria-label="Traffic Light System field notes">
-    <p class="eyebrow">FIELD NOTES</p>
-    <h2>Work the loop.</h2>
+  return `<aside class="study-coach" aria-label="${escapeHtml(c.eyebrow)}">
+    <p class="eyebrow">${escapeHtml(c.eyebrow)}</p>
+    <h2>${escapeHtml(c.title)}</h2>
     <ol class="coach-list">
-      <li>
-        <span class="coach-dot red"></span>
-        <div><strong>Ask in red.</strong><p>Write what you are genuinely unsure about under each keyword. Rough questions are fine.</p></div>
-      </li>
-      <li>
-        <span class="coach-dot green"></span>
-        <div><strong>Answer, then turn green.</strong><p>Only mark it green when you can explain it in your own words and link it to another keyword.</p></div>
-      </li>
-      <li>
-        <span class="coach-dot amber"></span>
-        <div><strong>Chunk what connects.</strong><p>Move keywords that share a mechanism, cause, or contrast into one chunk and name the idea.</p></div>
-      </li>
-      <li>
-        <span class="coach-dot ink"></span>
-        <div><strong>Cycle back to red.</strong><p>New understanding should create sharper questions. Keep asking until the timer ends.</p></div>
-      </li>
+      ${c.items
+        .map(
+          (item, index) => `<li>
+            <span class="coach-dot ${['red', 'green', 'amber', 'ink'][index] ?? 'ink'}"></span>
+            <div><strong>${escapeHtml(item.title)}</strong><p>${escapeHtml(item.body)}</p></div>
+          </li>`,
+        )
+        .join('')}
     </ol>
     <div class="coach-meter">
-      <div class="coach-meter-head"><span>Answer rate</span><strong data-coach-rate>${rate}%</strong></div>
+      <div class="coach-meter-head"><span>${escapeHtml(c.answerRate)}</span><strong data-coach-rate>${rate}%</strong></div>
       <div class="coach-meter-track"><div class="coach-meter-fill" data-coach-fill style="width:${rate}%"></div></div>
-      <p data-coach-note>${escapeHtml(coachNoteFor(stats))}</p>
+      <p data-coach-note>${escapeHtml(coachNoteFor(stats, m))}</p>
     </div>
-    <p class="coach-foot">${icon('clock', { size: 14 })} The timer decides when to stop — not when you feel “ready”.</p>
+    <p class="coach-foot">${icon('clock', { size: 14 })} ${escapeHtml(c.foot)}</p>
   </aside>`;
 }
 
@@ -748,36 +756,36 @@ function renderBoardMarkup() {
 }
 
 function renderColumnMarkup(column) {
+  const m = messages();
   const session = state.session;
   const isInbox = column.id === INBOX_ID;
   const keywordIds = column.keywordIds.filter((id) => session.keywords[id]);
   const cards = keywordIds.map((id) => renderKeywordCardMarkup(session.keywords[id])).join('');
-  const emptyMessage = isInbox
-    ? 'Keywords you un-chunk land here. Drag one back to loosen it.'
-    : 'Drop keywords here to build this chunk.';
+  const emptyMessage = isInbox ? m.study.emptyInbox : m.study.emptyChunk;
   const titleMarkup = isInbox
-    ? `<h2 class="column-heading">Keywords</h2>`
-    : `<input class="chunk-title-input" data-role="chunk-title" data-chunk-id="${escapeHtml(column.id)}" value="${escapeHtml(column.title)}" aria-label="Chunk name" maxlength="60" spellcheck="false" autocomplete="off" title="Rename this chunk" />`;
+    ? `<h2 class="column-heading">${escapeHtml(m.study.columnKeywords)}</h2>`
+    : `<input class="chunk-title-input" data-role="chunk-title" data-chunk-id="${escapeHtml(column.id)}" value="${escapeHtml(column.title)}" aria-label="${escapeHtml(m.study.chunkNameAria)}" maxlength="60" spellcheck="false" autocomplete="off" title="${escapeHtml(m.study.chunkNameTitle)}" />`;
+  const columnAria = isInbox ? m.study.columnKeywordsAria : fmt(m.study.columnChunkAria, { title: column.title });
 
-  return `<section class="column ${isInbox ? 'column-inbox' : 'column-chunk'}" data-column-id="${escapeHtml(column.id)}" aria-label="${isInbox ? 'Keywords, unchunked' : `Chunk: ${escapeHtml(column.title)}`}">
+  return `<section class="column ${isInbox ? 'column-inbox' : 'column-chunk'}" data-column-id="${escapeHtml(column.id)}" aria-label="${escapeHtml(columnAria)}">
     <header class="column-head">
       <div class="column-title-wrap">
         ${titleMarkup}
-        <span class="column-count" data-column-count="${escapeHtml(column.id)}" title="${pluralize(keywordIds.length, 'keyword')}">${keywordIds.length}</span>
+        <span class="column-count" data-column-count="${escapeHtml(column.id)}" title="${escapeHtml(countKeywords(m, keywordIds.length))}">${keywordIds.length}</span>
       </div>
       ${
         isInbox
           ? ''
-          : `<button type="button" class="icon-btn small column-dissolve" data-action="dissolve-chunk" data-chunk-id="${escapeHtml(column.id)}" aria-label="Dissolve chunk ${escapeHtml(column.title)} and return its keywords to Keywords" title="Dissolve chunk (keywords go back to Keywords)">${icon('close', { size: 15 })}</button>`
+          : `<button type="button" class="icon-btn small column-dissolve" data-action="dissolve-chunk" data-chunk-id="${escapeHtml(column.id)}" aria-label="${escapeHtml(fmt(m.study.dissolveChunkAria, { title: column.title }))}" title="${escapeHtml(m.study.dissolveChunkTitle)}">${icon('close', { size: 14 })}</button>`
       }
     </header>
     <div class="column-cards" data-column-cards="${escapeHtml(column.id)}">
-      ${cards || `<div class="column-empty" data-column-empty>${emptyMessage}</div>`}
+      ${cards || `<div class="column-empty" data-column-empty>${escapeHtml(emptyMessage)}</div>`}
     </div>
     ${
       isInbox
         ? `<form class="add-keyword-form" data-form="add-keyword" novalidate>
-            <input class="add-keyword-input" data-role="new-keyword-input" type="text" placeholder="+ Add your own keyword" aria-label="Add your own keyword" maxlength="80" autocomplete="off" spellcheck="false" />
+            <input class="add-keyword-input" data-role="new-keyword-input" type="text" placeholder="${escapeHtml(m.study.addKeywordPlaceholder)}" aria-label="${escapeHtml(m.study.addKeywordAria)}" maxlength="80" autocomplete="off" spellcheck="false" />
           </form>`
         : ''
     }
@@ -785,46 +793,60 @@ function renderColumnMarkup(column) {
 }
 
 function renderKeywordCardMarkup(keyword) {
+  const m = messages();
   const total = keyword.questions.length;
   const green = keyword.questions.filter((question) => question.status === 'green').length;
   const allGreen = total > 0 && green === total;
   const progressText = total > 0 ? `${green}/${total}` : '';
-  const questionsMarkup = keyword.questions.map((question) => renderQuestionMarkup(question, keyword.id)).join('');
+  const progressAria = total > 0 ? fmt(m.study.cardProgressAria, { green, total }) : m.study.noQuestionsAria;
+  const questionsMarkup = keyword.questions.map((question) => renderQuestionMarkup(question, keyword.id, m)).join('');
+  const isFormOpen = state.openQuestionFor === keyword.id;
+  const plusLabel = fmt(m.study.addQuestionButtonAria, { keyword: keyword.text });
 
-  return `<article class="keyword-card" data-card-id="${escapeHtml(keyword.id)}" data-keyword-id="${escapeHtml(keyword.id)}">
+  return `<article class="keyword-card ${isFormOpen ? 'is-question-form-open' : ''}" data-card-id="${escapeHtml(keyword.id)}" data-keyword-id="${escapeHtml(keyword.id)}">
     <div class="card-top">
-      <button type="button" class="drag-handle" draggable="true" data-role="drag-handle" data-keyword-id="${escapeHtml(keyword.id)}" data-action="open-move" aria-label="Move keyword ${escapeHtml(keyword.text)}: drag it, or press to choose a destination" title="Drag to a chunk, or click to choose where it goes">${icon('grip', { size: 18 })}</button>
+      <button type="button" class="drag-handle" draggable="true" data-role="drag-handle" data-keyword-id="${escapeHtml(keyword.id)}" data-action="open-move" aria-label="${escapeHtml(fmt(m.study.moveKeywordAria, { keyword: keyword.text }))}" title="${escapeHtml(m.study.moveKeywordTitle)}">${icon('grip', { size: 16 })}</button>
       <h3 class="keyword-text ${keyword.custom ? 'is-custom' : ''}">${escapeHtml(keyword.text)}</h3>
-      <span class="card-progress ${allGreen ? 'all-green' : ''}" data-role="card-progress" aria-label="${green} of ${total} questions answered">${progressText}</span>
+      <span class="card-progress ${allGreen ? 'all-green' : ''}" data-role="card-progress" aria-label="${escapeHtml(progressAria)}">${progressText}</span>
+      <button type="button" class="add-q-toggle" data-action="open-question-form" data-keyword-id="${escapeHtml(keyword.id)}" aria-label="${escapeHtml(plusLabel)}" aria-expanded="${isFormOpen}" title="${escapeHtml(plusLabel)}">${icon('plus', { size: 13 })}</button>
     </div>
     <div class="question-list" data-question-list>${questionsMarkup}</div>
     <form class="add-question-form" data-form="add-question" data-keyword-id="${escapeHtml(keyword.id)}" novalidate>
       <span class="add-q-plus" aria-hidden="true">+</span>
-      <textarea class="new-question-input" data-role="new-question-input" rows="1" placeholder="Add a question you're curious about…" aria-label="Add a question under ${escapeHtml(keyword.text)}" maxlength="600" enterkeyhint="enter" title="Press Enter to add · Shift+Enter for a new line"></textarea>
-      <button type="submit" class="sr-only">Add question</button>
+      <textarea class="new-question-input" data-role="new-question-input" rows="1" placeholder="${escapeHtml(m.study.addQuestionPlaceholder)}" aria-label="${escapeHtml(fmt(m.study.addQuestionAria, { keyword: keyword.text }))}" maxlength="600" enterkeyhint="enter" title="${escapeHtml(m.study.addQuestionTitle)}"></textarea>
+      <button type="submit" class="sr-only">${escapeHtml(m.study.addQuestionSr)}</button>
     </form>
   </article>`;
 }
 
-function renderQuestionMarkup(question, keywordId) {
+function renderQuestionMarkup(question, keywordId, m) {
   const isGreen = question.status === 'green';
-  const statusLabel = isGreen ? 'Answered. Click to mark red again.' : 'Mark as answered and turn green.';
+  const statusLabel = isGreen ? m.study.markRed : m.study.markGreen;
   return `<div class="question ${isGreen ? 'is-green' : 'is-red'}" data-question-id="${escapeHtml(question.id)}" data-keyword-id="${escapeHtml(keywordId)}">
-    <button type="button" class="q-status" data-action="toggle-question" data-keyword-id="${escapeHtml(keywordId)}" data-question-id="${escapeHtml(question.id)}" aria-pressed="${isGreen}" aria-label="${statusLabel}" title="${statusLabel}">${isGreen ? icon('check', { size: 13 }) : ''}</button>
-    <textarea class="question-text" data-role="question-text" data-keyword-id="${escapeHtml(keywordId)}" data-question-id="${escapeHtml(question.id)}" rows="1" maxlength="600" spellcheck="true" aria-label="Question under ${escapeHtml(state.session.keywords[keywordId]?.text ?? 'keyword')}">${escapeHtml(question.text)}</textarea>
-    <button type="button" class="q-delete" data-action="delete-question" data-keyword-id="${escapeHtml(keywordId)}" data-question-id="${escapeHtml(question.id)}" aria-label="Delete question" title="Delete question">${icon('close', { size: 13 })}</button>
+    <button type="button" class="q-status" data-action="toggle-question" data-keyword-id="${escapeHtml(keywordId)}" data-question-id="${escapeHtml(question.id)}" aria-pressed="${isGreen}" aria-label="${escapeHtml(statusLabel)}" title="${escapeHtml(statusLabel)}">${isGreen ? icon('check', { size: 11 }) : ''}</button>
+    <textarea class="question-text" data-role="question-text" data-keyword-id="${escapeHtml(keywordId)}" data-question-id="${escapeHtml(question.id)}" rows="1" maxlength="600" spellcheck="true" aria-label="${escapeHtml(fmt(m.study.questionAria, { keyword: state.session.keywords[keywordId]?.text ?? '' }))}">${escapeHtml(question.text)}</textarea>
+    <button type="button" class="q-delete" data-action="delete-question" data-keyword-id="${escapeHtml(keywordId)}" data-question-id="${escapeHtml(question.id)}" aria-label="${escapeHtml(m.study.deleteQuestion)}" title="${escapeHtml(m.study.deleteQuestion)}">${icon('close', { size: 12 })}</button>
   </div>`;
 }
 
 function renderNewChunkMarkup() {
-  return `<button type="button" class="column-new" data-new-chunk-drop data-action="add-chunk" aria-label="Create a new chunk. You can also drop a keyword here.">
-    <span class="new-chunk-plus">${icon('plus', { size: 20 })}</span>
-    <span class="new-chunk-title">New chunk</span>
-    <span class="new-chunk-hint">Drop a keyword here, or click to create an empty chunk.</span>
+  const m = messages();
+  return `<button type="button" class="column-new" data-new-chunk-drop data-action="add-chunk" aria-label="${escapeHtml(m.study.newChunkAria)}">
+    <span class="new-chunk-plus">${icon('plus', { size: 18 })}</span>
+    <span class="new-chunk-title">${escapeHtml(m.study.newChunkTitle)}</span>
+    <span class="new-chunk-hint">${escapeHtml(m.study.newChunkHint)}</span>
   </button>`;
 }
 
+function pruneOpenQuestionForm() {
+  if (!state.openQuestionFor) return;
+  const card = findByData('cardId', state.openQuestionFor);
+  const input = card?.querySelector('[data-role="new-question-input"]');
+  if (!input || !input.value.trim()) state.openQuestionFor = null;
+}
+
 function rerenderBoard() {
+  pruneOpenQuestionForm();
   const board = app.querySelector('[data-board]');
   if (!board) return;
   board.innerHTML = renderBoardMarkup();
@@ -834,20 +856,23 @@ function rerenderBoard() {
 
 function refreshStudyStats() {
   if (!state.session) return;
+  const m = messages();
   const stats = getStats(state.session);
-  const values = { questions: stats.questionCount, answered: stats.answeredCount, chunks: stats.chunkCount };
-  app.querySelectorAll('[data-stat]').forEach((target) => {
-    const key = target.dataset.stat;
-    if (key in values) target.textContent = String(values[key]);
+  const pills = {
+    questions: countQuestions(m, stats.questionCount),
+    answered: countAnswered(m, stats.answeredCount),
+    chunks: countChunks(m, stats.chunkCount),
+  };
+  app.querySelectorAll('[data-stat-pill]').forEach((target) => {
+    const key = target.dataset.statPill;
+    if (key in pills) target.textContent = pills[key];
   });
   app.querySelectorAll('[data-column-count]').forEach((target) => {
     const column = getColumn(state.session, target.dataset.columnCount);
     if (!column) return;
     target.textContent = String(column.keywordIds.length);
-    target.title = pluralize(column.keywordIds.length, 'keyword');
+    target.title = countKeywords(m, column.keywordIds.length);
   });
-  // Field notes are onboarding support: once two chunks exist, give the board
-  // the full width back so more chunks are visible side by side.
   const layout = app.querySelector('.study-layout');
   if (layout) layout.classList.toggle('has-coach', stats.chunkCount < 2);
   const rate = stats.questionCount > 0 ? Math.round((stats.answeredCount / stats.questionCount) * 100) : 0;
@@ -856,10 +881,11 @@ function refreshStudyStats() {
   const rateFill = app.querySelector('[data-coach-fill]');
   if (rateFill) rateFill.style.width = `${rate}%`;
   const note = app.querySelector('[data-coach-note]');
-  if (note) note.textContent = coachNoteFor(stats);
+  if (note) note.textContent = coachNoteFor(stats, m);
 }
 
 function updateCardProgress(keywordId, keyword) {
+  const m = messages();
   const card = findByData('cardId', keywordId);
   if (!card) return;
   const total = keyword.questions.length;
@@ -868,12 +894,13 @@ function updateCardProgress(keywordId, keyword) {
   if (!progress) return;
   progress.textContent = total > 0 ? `${green}/${total}` : '';
   progress.classList.toggle('all-green', total > 0 && green === total);
-  progress.setAttribute('aria-label', `${green} of ${total} questions answered`);
+  progress.setAttribute('aria-label', total > 0 ? fmt(m.study.cardProgressAria, { green, total }) : m.study.noQuestionsAria);
 }
 
 function updateQuestionElement(element, question) {
+  const m = messages();
   const isGreen = question.status === 'green';
-  const statusLabel = isGreen ? 'Answered. Click to mark red again.' : 'Mark as answered and turn green.';
+  const statusLabel = isGreen ? m.study.markRed : m.study.markGreen;
   element.classList.toggle('is-green', isGreen);
   element.classList.toggle('is-red', !isGreen);
   const button = element.querySelector('.q-status');
@@ -881,7 +908,7 @@ function updateQuestionElement(element, question) {
     button.setAttribute('aria-pressed', String(isGreen));
     button.setAttribute('aria-label', statusLabel);
     button.title = statusLabel;
-    button.innerHTML = isGreen ? icon('check', { size: 13 }) : '';
+    button.innerHTML = isGreen ? icon('check', { size: 11 }) : '';
   }
 }
 
@@ -904,12 +931,37 @@ function markCardMoved(keywordId, { focus = false } = {}) {
 /* -------------------------------------------------------------------------- */
 
 function findByData(key, value, root = document) {
-  return Array.from(root.querySelectorAll(`[data-${key.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}]`)).find(
-    (element) => element.dataset[key] === value,
-  );
+  const attribute = `data-${key.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}`;
+  return Array.from(root.querySelectorAll(`[${attribute}]`)).find((element) => element.dataset[key] === value);
+}
+
+function setQuestionFormOpen(keywordId) {
+  app.querySelectorAll('.keyword-card').forEach((card) => {
+    const isTarget = card.dataset.keywordId === keywordId;
+    card.classList.toggle('is-question-form-open', isTarget);
+    const toggle = card.querySelector('.add-q-toggle');
+    if (toggle) toggle.setAttribute('aria-expanded', String(isTarget));
+  });
+  state.openQuestionFor = keywordId;
+  const card = findByData('cardId', keywordId);
+  const input = card?.querySelector('[data-role="new-question-input"]');
+  if (input) {
+    autoGrow(input);
+    input.focus({ preventScroll: true });
+    input.scrollIntoView({ block: 'nearest' });
+  }
+}
+
+function closeQuestionForm(card) {
+  if (!card) return;
+  card.classList.remove('is-question-form-open');
+  const toggle = card.querySelector('.add-q-toggle');
+  if (toggle) toggle.setAttribute('aria-expanded', 'false');
+  if (state.openQuestionFor === card.dataset.keywordId) state.openQuestionFor = null;
 }
 
 function handleAddQuestion(form) {
+  const m = messages();
   const session = state.session;
   if (!session) return;
   const keywordId = form.dataset.keywordId;
@@ -927,8 +979,14 @@ function handleAddQuestion(form) {
   const card = findByData('cardId', keywordId);
   const list = card?.querySelector('[data-question-list]');
   if (list) {
-    list.insertAdjacentHTML('beforeend', renderQuestionMarkup(question, keywordId));
+    list.insertAdjacentHTML('beforeend', renderQuestionMarkup(question, keywordId, m));
     autoGrowAll(list);
+  }
+  state.openQuestionFor = keywordId;
+  if (card) {
+    card.classList.add('is-question-form-open');
+    const toggle = card.querySelector('.add-q-toggle');
+    if (toggle) toggle.setAttribute('aria-expanded', 'true');
   }
   updateCardProgress(keywordId, session.keywords[keywordId]);
   refreshStudyStats();
@@ -949,7 +1007,7 @@ function handleAddKeyword(form) {
   }
   const result = addKeyword(session, raw);
   if (!result.keyword) {
-    showToast(result.reason === 'duplicate' ? 'That keyword is already on your board.' : 'Type a keyword first.');
+    showToast(result.reason === 'duplicate' ? messages().toasts.duplicateKeyword : messages().toasts.typeKeyword);
     input.focus();
     return;
   }
@@ -971,6 +1029,7 @@ function handleAddKeyword(form) {
 function addChunkAndFocus() {
   const session = state.session;
   if (!session) return;
+  pruneOpenQuestionForm();
   const chunk = createChunk(session, {});
   rerenderBoard();
   queueSessionSave();
@@ -991,33 +1050,43 @@ function dissolveChunkFlow(chunkId) {
   if (dissolveChunk(session, chunkId)) {
     rerenderBoard();
     queueSessionSave();
-    showToast('Chunk dissolved — its keywords are back in Keywords.');
+    showToast(messages().toasts.chunkDissolved);
   }
 }
 
 function openMoveDialog(keywordId) {
+  const m = messages();
   const session = state.session;
   const keyword = session?.keywords[keywordId];
   if (!keyword) return;
   const current = getKeywordLocation(session, keywordId);
-  state.moveKeywordId = keywordId;
-  moveTitle.textContent = `Move “${keyword.text}”`;
-  moveSubtitle.textContent = 'Send this keyword to a chunk, back to Keywords, or start a new chunk with it.';
   const options = [];
   for (const column of session.columns) {
     const isCurrent = column.id === current?.id;
-    options.push(`<button type="button" class="move-option ${isCurrent ? 'is-current' : ''}" data-action="move-to" data-keyword-id="${escapeHtml(keywordId)}" data-column-id="${escapeHtml(column.id)}" ${isCurrent ? 'disabled' : ''}>
+    if (isCurrent) continue;
+    options.push(`<button type="button" class="move-option" data-action="move-to" data-keyword-id="${escapeHtml(keywordId)}" data-column-id="${escapeHtml(column.id)}">
       <span class="move-option-icon">${column.id === INBOX_ID ? icon('book', { size: 17 }) : icon('sparkles', { size: 17 })}</span>
-      <span class="move-option-copy"><strong>${escapeHtml(column.title)}</strong><small>${pluralize(column.keywordIds.length, 'keyword')}${isCurrent ? ' · current' : ''}</small></span>
-      ${isCurrent ? icon('check', { size: 16 }) : icon('arrowRight', { size: 16 })}
+      <span class="move-option-copy"><strong>${escapeHtml(column.title)}</strong><small>${escapeHtml(countKeywords(m, column.keywordIds.length))}</small></span>
+      ${icon('arrowRight', { size: 16 })}
     </button>`);
   }
   options.push(`<button type="button" class="move-option is-accent" data-action="move-to" data-keyword-id="${escapeHtml(keywordId)}" data-column-id="__new__">
     <span class="move-option-icon accent">${icon('plus', { size: 17 })}</span>
-    <span class="move-option-copy"><strong>New chunk</strong><small>Create a chunk and place this keyword inside</small></span>
+    <span class="move-option-copy"><strong>${escapeHtml(m.study.moveDialog.newChunk)}</strong><small>${escapeHtml(m.study.moveDialog.newChunkSub)}</small></span>
     ${icon('arrowRight', { size: 16 })}
   </button>`);
-  moveOptions.innerHTML = options.join('');
+
+  moveDialog.innerHTML = `<div class="modal-card">
+    <header class="modal-head">
+      <div>
+        <p class="eyebrow">${escapeHtml(m.study.moveDialog.eyebrow)}</p>
+        <h2 id="move-title" class="modal-title">${escapeHtml(fmt(m.study.moveDialog.title, { keyword: keyword.text }))}</h2>
+      </div>
+      <button type="button" class="icon-btn" data-action="close-move" aria-label="${escapeHtml(m.study.moveDialog.closeAria)}">${icon('close', { size: 18 })}</button>
+    </header>
+    <p id="move-subtitle" class="modal-lead">${escapeHtml(m.study.moveDialog.subtitle)}</p>
+    <div id="move-options" class="move-options">${options.join('')}</div>
+  </div>`;
   moveDialog.showModal();
 }
 
@@ -1025,11 +1094,9 @@ function moveToDestination(keywordId, columnId) {
   if (moveDialog.open) moveDialog.close();
   const session = state.session;
   if (!session || !session.keywords[keywordId]) return;
-  if (columnId === '__new__') {
-    createChunk(session, { keywordId });
-  } else {
-    moveKeyword(session, keywordId, columnId);
-  }
+  pruneOpenQuestionForm();
+  if (columnId === '__new__') createChunk(session, { keywordId });
+  else moveKeyword(session, keywordId, columnId);
   rerenderBoard();
   queueSessionSave();
   markCardMoved(keywordId);
@@ -1089,9 +1156,7 @@ function handleDragOver(event) {
   app.querySelectorAll('.drop-before').forEach((element) => {
     if (element !== hoveredCard) element.classList.remove('drop-before');
   });
-  if (column && hoveredCard && hoveredCard.dataset.cardId !== state.draggingId) {
-    hoveredCard.classList.add('drop-before');
-  }
+  if (column && hoveredCard && hoveredCard.dataset.cardId !== state.draggingId) hoveredCard.classList.add('drop-before');
 }
 
 function handleDragLeave(event) {
@@ -1100,9 +1165,7 @@ function handleDragLeave(event) {
   if (!zone) return;
   if (event.relatedTarget && zone.contains(event.relatedTarget)) return;
   zone.classList.remove('drag-over');
-  if (zone.matches?.('[data-column-id]')) {
-    zone.querySelectorAll('.drop-before').forEach((element) => element.classList.remove('drop-before'));
-  }
+  if (zone.matches?.('[data-column-id]')) zone.querySelectorAll('.drop-before').forEach((element) => element.classList.remove('drop-before'));
 }
 
 function handleDrop(event) {
@@ -1119,6 +1182,7 @@ function handleDrop(event) {
   let createdChunk = false;
 
   if (newZone) {
+    pruneOpenQuestionForm();
     createChunk(session, { keywordId });
     moved = true;
     createdChunk = true;
@@ -1127,6 +1191,7 @@ function handleDrop(event) {
       finishDrag();
       return;
     }
+    pruneOpenQuestionForm();
     const beforeId = hoveredCard?.dataset.cardId ?? null;
     moved = moveKeyword(session, keywordId, column.dataset.columnId, beforeId);
   }
@@ -1135,7 +1200,7 @@ function handleDrop(event) {
     rerenderBoard();
     queueSessionSave();
     markCardMoved(keywordId);
-    if (createdChunk) showToast('New chunk created.');
+    if (createdChunk) showToast(messages().toasts.newChunk);
   }
 }
 
@@ -1144,25 +1209,24 @@ function handleDrop(event) {
 /* -------------------------------------------------------------------------- */
 
 function renderGeneratingTest() {
+  const m = messages();
   const session = state.session;
+  const lm = m.loaders.test;
   renderLoaderPage({
-    eyebrow: 'STUDY SPRINT COMPLETE',
+    eyebrow: lm.eyebrow,
     title: session.subject,
-    messages: LOADER_MESSAGES.test,
-    hint: 'The AI is writing a fresh short-answer and long-answer test. This usually takes 15–30 seconds.',
+    messages: lm.messages,
+    hint: fmt(lm.hint, { language: languageLabelForLoader() }),
   });
-  document.title = `Writing your retrieval test… — ${APP_NAME}`;
+  document.title = lm.title;
 }
 
 function renderGradingLoader() {
+  const m = messages();
   const session = state.session;
-  renderLoaderPage({
-    eyebrow: 'RETRIEVAL TEST SUBMITTED',
-    title: session.subject,
-    messages: LOADER_MESSAGES.grading,
-    hint: 'The examiner is marking your answers against the key points and writing feedback for your next loop.',
-  });
-  document.title = `Grading your test… — ${APP_NAME}`;
+  const lm = m.loaders.grading;
+  renderLoaderPage({ eyebrow: lm.eyebrow, title: session.subject, messages: lm.messages, hint: lm.hint });
+  document.title = lm.title;
 }
 
 async function beginTestGeneration({ retry = false } = {}) {
@@ -1173,8 +1237,8 @@ async function beginTestGeneration({ retry = false } = {}) {
 
   markTestGenerating(session, Date.now());
   clearSessionError(session);
+  state.openQuestionFor = null;
   const token = ++state.generationToken;
-  const now = Date.now();
   if (session.studyTimer.status === 'running') session.studyTimer = expireTimer(session.studyTimer);
   await syncAlarms();
   await persistSessionNow();
@@ -1188,6 +1252,8 @@ async function beginTestGeneration({ retry = false } = {}) {
       longCount: state.settings.longCount,
       apiKey: state.settings.apiKey,
       model: state.settings.model,
+      language: lang(),
+      reasoningEffort: state.settings.reasoningEffort,
     });
     if (token !== state.generationToken || state.session !== session) return;
     startTest(session, test, { now: Date.now(), testMinutes: state.settings.testMinutes });
@@ -1196,7 +1262,7 @@ async function beginTestGeneration({ retry = false } = {}) {
     renderTesting();
   } catch (error) {
     if (token !== state.generationToken || state.session !== session) return;
-    setSessionError(session, ERROR_KINDS.generateTest, describeAIError(error));
+    setSessionError(session, ERROR_KINDS.generateTest, describeAIError(error, lang()));
     await persistSessionNow();
     renderGenerationError();
   }
@@ -1204,44 +1270,44 @@ async function beginTestGeneration({ retry = false } = {}) {
 
 function renderAIError({ kind, message }) {
   stopLoaderRotation();
+  const m = messages();
+  const ui = m.errors.ui;
   const isGeneration = kind === ERROR_KINDS.generateTest;
-  const eyebrow = isGeneration ? 'STUDY SPRINT COMPLETE' : 'RETRIEVAL TEST SUBMITTED';
-  const title = isGeneration ? 'The test couldn’t be generated yet.' : 'Your test couldn’t be graded yet.';
-  const reassurance = isGeneration
-    ? 'Your keywords, chunks, and red/green notes are saved. Fix the issue below, then retry — nothing you wrote was lost.'
-    : 'Your answers are saved. Fix the issue below, then retry grading — you do not need to retake the test.';
+  const eyebrow = isGeneration ? ui.generationEyebrow : ui.gradingEyebrow;
+  const title = isGeneration ? ui.generationTitle : ui.gradingTitle;
+  const reassurance = isGeneration ? ui.generationReassurance : ui.gradingReassurance;
   const retryAction = isGeneration ? 'retry-generation' : 'retry-grading';
-  const retryLabel = isGeneration ? 'Retry test generation' : 'Retry grading';
+  const retryLabel = isGeneration ? ui.retryGeneration : ui.retryGrading;
   app.innerHTML = `<div class="simple-page">
-    ${renderSimpleNav()}
+    ${renderSimpleNav(m)}
     <main class="state-page container">
       <div class="state-card error-card" role="alert">
         <div class="state-icon error">${icon('sparkles', { size: 24 })}</div>
-        <p class="eyebrow">${eyebrow}</p>
-        <h1>${title}</h1>
+        <p class="eyebrow">${escapeHtml(eyebrow)}</p>
+        <h1>${escapeHtml(title)}</h1>
         <p class="state-message">${escapeHtml(message)}</p>
-        <p class="state-reassurance">${reassurance}</p>
+        <p class="state-reassurance">${escapeHtml(reassurance)}</p>
         <div class="state-actions">
-          <button type="button" class="btn btn-primary" data-action="${retryAction}">${icon('refresh', { size: 16 })} ${retryLabel}</button>
-          <button type="button" class="btn btn-ghost" data-action="open-settings">${icon('gear', { size: 16 })} Open settings</button>
-          <button type="button" class="btn btn-quiet" data-action="new-session">Start over</button>
+          <button type="button" class="btn btn-primary" data-action="${retryAction}">${icon('refresh', { size: 16 })} ${escapeHtml(retryLabel)}</button>
+          <button type="button" class="btn btn-ghost" data-action="open-settings">${icon('gear', { size: 16 })} ${escapeHtml(m.common.settings)}</button>
+          <button type="button" class="btn btn-quiet" data-action="new-session">${escapeHtml(m.common.startOver)}</button>
         </div>
       </div>
     </main>
   </div>`;
-  document.title = `${isGeneration ? 'Test generation paused' : 'Grading paused'} — ${APP_NAME}`;
+  document.title = isGeneration ? ui.docGeneration : ui.docGrading;
 }
 
 function renderGenerationError() {
   const session = state.session;
   if (!session) return;
-  renderAIError({ kind: ERROR_KINDS.generateTest, message: session.error?.message ?? 'Something went wrong while writing the test.' });
+  renderAIError({ kind: ERROR_KINDS.generateTest, message: session.error?.message ?? messages().errors.generic });
 }
 
 function renderGradingError() {
   const session = state.session;
   if (!session) return;
-  renderAIError({ kind: ERROR_KINDS.grading, message: session.error?.message ?? 'Something went wrong while grading the test.' });
+  renderAIError({ kind: ERROR_KINDS.grading, message: session.error?.message ?? messages().errors.generic });
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1250,12 +1316,14 @@ function renderGradingError() {
 
 function renderTesting() {
   stopLoaderRotation();
+  state.openQuestionFor = null;
+  const m = messages();
+  const t = m.test;
   const session = state.session;
   const test = session.test;
   const questions = getTestQuestions(session);
   const maxScore = getTestMaxScore(session);
   const answered = countAnsweredTestQuestions(session);
-
   const shortStart = 1;
   const longStart = 1 + test.shortAnswer.length;
 
@@ -1264,59 +1332,59 @@ function renderTesting() {
     <main class="test-main container">
       <header class="test-head">
         <div class="test-head-copy">
-          <p class="eyebrow">${icon('lock', { size: 13 })} RETRIEVAL CHECKPOINT · CLOSED NOTES</p>
+          <p class="eyebrow">${icon('lock', { size: 13 })} ${escapeHtml(t.eyebrow)}</p>
           <h1>${escapeHtml(session.subject)}</h1>
-          <p class="test-sub">Answer from memory. The test submits itself when the timer reaches 00:00.</p>
+          <p class="test-sub">${escapeHtml(t.sub)}</p>
         </div>
         <div class="test-head-side">
           <div class="test-meta">
-            <span class="stat-pill">${questions.length} questions</span>
-            <span class="stat-pill">${maxScore} marks</span>
-            <span class="stat-pill pill-strong" data-test-answered>${answered} / ${questions.length} answered</span>
+            <span class="stat-pill">${escapeHtml(fmt(questions.length === 1 ? t.questionsOne : t.questions, { count: questions.length }))}</span>
+            <span class="stat-pill">${escapeHtml(fmt(t.marks, { count: maxScore }))}</span>
+            <span class="stat-pill pill-strong" data-test-answered>${escapeHtml(fmt(t.answered, { answered, total: questions.length }))}</span>
           </div>
-          <button type="button" class="btn btn-quiet btn-sm" data-action="new-session">Start over</button>
+          <button type="button" class="btn btn-quiet btn-sm" data-action="new-session">${escapeHtml(m.common.startOver)}</button>
         </div>
       </header>
 
       <article class="exam-paper">
         <div class="exam-topline">
-          <span>${icon('book', { size: 15 })} ${test.shortAnswer.length} short answers · ${test.longAnswer.length} long answers</span>
-          <span>${icon('clock', { size: 15 })} Auto-submits at 00:00</span>
+          <span>${icon('book', { size: 15 })} ${escapeHtml(fmt(t.topLine, { short: test.shortAnswer.length, long: test.longAnswer.length }))}</span>
+          <span>${icon('clock', { size: 15 })} ${escapeHtml(t.autoSubmit)}</span>
         </div>
         ${renderExamPart({
-          title: 'Part A — Short answers',
-          note: `${test.shortAnswer.length} × ${test.shortAnswer[0]?.marks ?? 2} marks`,
+          title: t.partShort,
+          note: fmt(t.partNote, { count: test.shortAnswer.length, marks: test.shortAnswer[0]?.marks ?? 2 }),
           questions: test.shortAnswer,
           startNumber: shortStart,
           answers: session.answers,
+          m,
         })}
         ${renderExamPart({
-          title: 'Part B — Long answers',
-          note: `${test.longAnswer.length} × ${test.longAnswer[0]?.marks ?? 5} marks`,
+          title: t.partLong,
+          note: fmt(t.partNote, { count: test.longAnswer.length, marks: test.longAnswer[0]?.marks ?? 5 }),
           questions: test.longAnswer,
           startNumber: longStart,
           answers: session.answers,
+          m,
         })}
         <div class="test-submit-row">
           <div class="test-submit-copy">
-            <strong>Finished before the clock?</strong>
-            <p>Once submitted, your answers lock and are graded against the mark scheme.</p>
+            <strong>${escapeHtml(t.finishedTitle)}</strong>
+            <p>${escapeHtml(t.finishedBody)}</p>
           </div>
-          <button type="button" class="btn btn-primary btn-lg" data-action="submit-test">Submit test ${icon('arrowRight', { size: 18 })}</button>
+          <button type="button" class="btn btn-primary btn-lg" data-action="submit-test">${escapeHtml(t.submit)} ${icon('arrowRight', { size: 18 })}</button>
         </div>
       </article>
     </main>
   </div>`;
 
   updateTimerBar('test', session.testTimer, Date.now());
-  document.title = `Retrieval test — ${APP_NAME}`;
+  document.title = t.docTitle;
   autoGrowAll();
 }
 
-function renderExamPart({ title, note, questions, startNumber, answers }) {
-  const items = questions
-    .map((question, index) => renderExamQuestion(question, startNumber + index, answers?.[question.id] ?? ''))
-    .join('');
+function renderExamPart({ title, note, questions, startNumber, answers, m }) {
+  const items = questions.map((question, index) => renderExamQuestion(question, startNumber + index, answers?.[question.id] ?? '', m)).join('');
   return `<section class="exam-part">
     <div class="exam-part-head">
       <h2>${escapeHtml(title)}</h2>
@@ -1326,26 +1394,28 @@ function renderExamPart({ title, note, questions, startNumber, answers }) {
   </section>`;
 }
 
-function renderExamQuestion(question, number, value) {
+function renderExamQuestion(question, number, value, m) {
+  const t = m.test;
   const isLong = question.type === 'long';
   return `<div class="exam-question" data-test-question="${escapeHtml(question.id)}">
     <div class="exam-q-head">
       <span class="q-num" aria-hidden="true">${number}</span>
-      <span class="q-part-label">${isLong ? 'Long answer' : 'Short answer'}</span>
-      <span class="marks">${question.marks} marks</span>
+      <span class="q-part-label">${escapeHtml(isLong ? t.longAnswer : t.shortAnswer)}</span>
+      <span class="marks">${escapeHtml(fmt(t.questionMarks, { marks: question.marks }))}</span>
     </div>
     <p class="exam-prompt" id="prompt-${escapeHtml(question.id)}">${escapeHtml(question.prompt)}</p>
-    <textarea class="test-answer ${isLong ? 'is-long' : ''}" data-role="test-answer" data-question-id="${escapeHtml(question.id)}" rows="${isLong ? 7 : 3}" placeholder="Write your answer…" aria-labelledby="prompt-${escapeHtml(question.id)}" maxlength="${isLong ? 5000 : 1500}" spellcheck="true">${escapeHtml(value)}</textarea>
+    <textarea class="test-answer ${isLong ? 'is-long' : ''}" data-role="test-answer" data-question-id="${escapeHtml(question.id)}" rows="${isLong ? 7 : 3}" placeholder="${escapeHtml(t.answerPlaceholder)}" aria-labelledby="prompt-${escapeHtml(question.id)}" aria-label="${escapeHtml(fmt(t.answerAria, { number }))}" maxlength="${isLong ? 5000 : 1500}" spellcheck="true">${escapeHtml(value)}</textarea>
   </div>`;
 }
 
 function updateTestAnsweredDisplay() {
   const session = state.session;
   if (!session?.test) return;
+  const t = messages().test;
   const total = getTestQuestions(session).length;
   const answered = countAnsweredTestQuestions(session);
   app.querySelectorAll('[data-test-answered]').forEach((target) => {
-    target.textContent = `${answered} / ${total} answered`;
+    target.textContent = fmt(t.answered, { answered, total });
   });
 }
 
@@ -1354,15 +1424,16 @@ async function submitTest(auto = false) {
   if (!session || session.stage !== STAGES.testing) return;
 
   if (!auto) {
+    const m = messages();
     const total = getTestQuestions(session).length;
     const unanswered = total - countAnsweredTestQuestions(session);
+    const message = unanswered > 0
+      ? fmt(unanswered === 1 ? m.confirm.submitBlankOne : m.confirm.submitBlankOther, { count: unanswered })
+      : m.confirm.submitAll;
     const confirmed = await confirmAction({
-      title: 'Submit your test?',
-      message:
-        unanswered > 0
-          ? `${pluralize(unanswered, 'question')} ${unanswered === 1 ? 'is' : 'are'} still blank. Once submitted, answers lock and the AI grades your test.`
-          : 'All questions are answered. Once submitted, answers lock and the AI grades your test.',
-      confirmLabel: 'Submit for grading',
+      title: m.confirm.submitTitle,
+      message,
+      confirmLabel: m.confirm.submitConfirm,
     });
     if (!confirmed || state.session !== session || session.stage !== STAGES.testing) return;
   }
@@ -1385,6 +1456,8 @@ async function ensureGraded() {
       session,
       apiKey: state.settings.apiKey,
       model: state.settings.model,
+      language: lang(),
+      reasoningEffort: state.settings.reasoningEffort,
     });
     if (token !== state.gradingToken || state.session !== session) return;
     session.grading = grading;
@@ -1396,7 +1469,7 @@ async function ensureGraded() {
     renderResults();
   } catch (error) {
     if (token !== state.gradingToken || state.session !== session) return;
-    setSessionError(session, ERROR_KINDS.grading, describeAIError(error));
+    setSessionError(session, ERROR_KINDS.grading, describeAIError(error, lang()));
     await persistSessionNow();
     renderGradingError();
   }
@@ -1408,6 +1481,9 @@ async function ensureGraded() {
 
 function renderResults() {
   stopLoaderRotation();
+  state.openQuestionFor = null;
+  const m = messages();
+  const r = m.results;
   const session = state.session;
   const grading = session?.grading;
   if (!session || !grading) {
@@ -1417,6 +1493,8 @@ function renderResults() {
   const questions = getTestQuestions(session);
   const questionMap = new Map(questions.map((question, index) => [question.id, { question, index }]));
   const fullMarks = grading.questions.filter((item) => item.verdict === 'correct').length;
+  const gradeKey = gradeKeyFor(grading);
+  const gradeLabel = m.grades[gradeKey] ?? m.grades.developing;
   const band = grading.gradeBand || (grading.percentage >= 80 ? 'high' : grading.percentage >= 60 ? 'mid' : 'low');
 
   const insightList = (items) => items.map((item) => `<li>${escapeHtml(item)}</li>`).join('');
@@ -1426,33 +1504,33 @@ function renderResults() {
       if (!entry) return '';
       const { question, index } = entry;
       const answer = session.answers?.[question.id] ?? '';
-      const verdictLabel = grade.verdict[0].toUpperCase() + grade.verdict.slice(1);
-      const partLabel = question.type === 'short' ? 'Short answer' : 'Long answer';
+      const verdictLabel = m.verdicts[grade.verdict] ?? m.verdicts.incorrect;
+      const partLabel = question.type === 'short' ? m.report.partShort : m.report.partLong;
       const missingMarkup =
         grade.missing.length > 0
-          ? `<div class="missing-block"><h4>To add or sharpen</h4><div class="missing-points">${grade.missing.map((item) => `<span class="missing-chip">${escapeHtml(item)}</span>`).join('')}</div></div>`
+          ? `<div class="missing-block"><h4>${escapeHtml(r.toAdd)}</h4><div class="missing-points">${grade.missing.map((item) => `<span class="missing-chip">${escapeHtml(item)}</span>`).join('')}</div></div>`
           : '';
       return `<details class="review-item" ${grade.verdict === 'correct' ? '' : 'open'}>
         <summary>
           <span class="review-qnum">Q${index + 1}</span>
           <span class="review-prompt">${escapeHtml(question.prompt)}</span>
-          <span class="verdict ${grade.verdict}">${verdictLabel}</span>
+          <span class="verdict ${grade.verdict}">${escapeHtml(verdictLabel)}</span>
           <span class="review-score">${formatMark(grade.awarded)} / ${formatMark(grade.max)}</span>
           <span class="review-chevron">${icon('chevronDown', { size: 17 })}</span>
         </summary>
         <div class="review-body">
           <div class="answer-grid">
             <div class="answer-box">
-              <h4>Your answer · ${partLabel}</h4>
-              <p class="user-answer">${answer.trim() ? escapeHtml(answer) : '<em>No answer given.</em>'}</p>
+              <h4>${escapeHtml(fmt(r.yourAnswer, { part: partLabel }))}</h4>
+              <p class="user-answer">${answer.trim() ? escapeHtml(answer) : `<em>${escapeHtml(r.noAnswer)}</em>`}</p>
             </div>
             <div class="answer-box is-model">
-              <h4>Model answer</h4>
+              <h4>${escapeHtml(r.modelAnswer)}</h4>
               <p>${richText(question.modelAnswer)}</p>
             </div>
           </div>
           <div class="review-feedback">
-            <h4>Examiner feedback</h4>
+            <h4>${escapeHtml(r.feedback)}</h4>
             <p>${richText(grade.feedback)}</p>
           </div>
           ${missingMarkup}
@@ -1465,77 +1543,77 @@ function renderResults() {
     <header class="landing-nav container">
       <span class="brand-link">${brandMarkup()}</span>
       <div class="nav-actions">
-        <span class="nav-status is-on"><i></i>Session complete</span>
-        <button type="button" class="btn btn-ghost btn-sm" data-action="new-session">New subject</button>
+        <span class="nav-status is-on"><i></i>${escapeHtml(r.sessionComplete)}</span>
+        <button type="button" class="btn btn-ghost btn-sm" data-action="new-session">${escapeHtml(m.common.newSubject)}</button>
       </div>
     </header>
     <main class="results-main container">
       <section class="results-hero">
-        <div class="score-ring band-${band}" style="--pct:${grading.percentage}" role="img" aria-label="Score ${grading.percentage} percent, ${escapeHtml(grading.gradeLabel)}">
+        <div class="score-ring band-${band}" style="--pct:${grading.percentage}" role="img" aria-label="${escapeHtml(fmt(r.scoreAria, { percentage: grading.percentage, label: gradeLabel }))}">
           <div class="score-inner">
             <span class="score-pct">${grading.percentage}%</span>
-            <span class="score-caption">${escapeHtml(grading.gradeLabel)}</span>
+            <span class="score-caption">${escapeHtml(gradeLabel)}</span>
           </div>
         </div>
         <div class="results-copy">
-          <p class="eyebrow">RETRIEVAL CHECKPOINT · ${escapeHtml(session.subject)}</p>
-          <h1>${escapeHtml(grading.gradeLabel)}.</h1>
-          <p class="score-line">${formatMark(grading.score)} / ${formatMark(grading.maxScore)} marks · ${fullMarks} of ${questions.length} questions at full marks</p>
+          <p class="eyebrow">${escapeHtml(fmt(r.eyebrow, { subject: session.subject }))}</p>
+          <h1>${escapeHtml(gradeLabel)}.</h1>
+          <p class="score-line">${escapeHtml(fmt(r.marksLine, { score: formatMark(grading.score), max: formatMark(grading.maxScore), full: fullMarks, total: questions.length }))}</p>
           <p class="overall-feedback">${richText(grading.overallFeedback)}</p>
           <div class="result-actions">
-            <button type="button" class="btn btn-primary" data-action="study-again">${icon('refresh', { size: 16 })} Study this subject again</button>
-            <button type="button" class="btn btn-ghost" data-action="new-session">New subject</button>
-            <button type="button" class="btn btn-ghost" data-action="download-report">${icon('download', { size: 16 })} Download report</button>
+            <button type="button" class="btn btn-primary" data-action="study-again">${icon('refresh', { size: 16 })} ${escapeHtml(r.studyAgain)}</button>
+            <button type="button" class="btn btn-ghost" data-action="new-session">${escapeHtml(r.newSubject)}</button>
+            <button type="button" class="btn btn-ghost" data-action="download-report">${icon('download', { size: 16 })} ${escapeHtml(r.downloadReport)}</button>
           </div>
         </div>
       </section>
 
-      <section class="insight-grid" aria-label="Diagnostic summary">
+      <section class="insight-grid" aria-label="${escapeHtml(r.strengths)}">
         <article class="insight-card strengths">
-          <h3><span class="insight-icon">${icon('check', { size: 14 })}</span> Strengths</h3>
+          <h3><span class="insight-icon">${icon('check', { size: 14 })}</span> ${escapeHtml(r.strengths)}</h3>
           <ul>${insightList(grading.strengths)}</ul>
         </article>
         <article class="insight-card gaps">
-          <h3><span class="insight-icon">${icon('plus', { size: 14 })}</span> Gaps to close</h3>
+          <h3><span class="insight-icon">${icon('plus', { size: 14 })}</span> ${escapeHtml(r.gaps)}</h3>
           <ul>${insightList(grading.gaps)}</ul>
         </article>
         <article class="insight-card next">
-          <h3><span class="insight-icon">${icon('arrowRight', { size: 14 })}</span> Next steps</h3>
+          <h3><span class="insight-icon">${icon('arrowRight', { size: 14 })}</span> ${escapeHtml(r.nextSteps)}</h3>
           <ul>${insightList(grading.nextSteps)}</ul>
         </article>
       </section>
 
-      <section class="tls-advice" aria-label="Advice for your next Traffic Light System loop">
+      <section class="tls-advice" aria-label="${escapeHtml(r.tlsEyebrow)}">
         <div class="tls-advice-light">${TRAFFIC_LIGHT}</div>
         <div class="tls-advice-copy">
-          <p class="eyebrow eyebrow-light">YOUR NEXT TRAFFIC-LIGHT LOOP</p>
-          <h2>Close the loop — don’t just reread.</h2>
+          <p class="eyebrow eyebrow-light">${escapeHtml(r.tlsEyebrow)}</p>
+          <h2>${escapeHtml(r.tlsTitle)}</h2>
           <p>${richText(grading.tlsAdvice)}</p>
         </div>
       </section>
 
       <section class="review-section" aria-labelledby="review-title">
         <div class="section-heading">
-          <h2 id="review-title">Question review</h2>
-          <span class="section-note">${questions.length} questions · ${formatDate(grading.gradedAt || session.gradedAt || Date.now())}</span>
+          <h2 id="review-title">${escapeHtml(r.reviewTitle)}</h2>
+          <span class="section-note">${escapeHtml(fmt(r.reviewNote, { count: questions.length, date: formatDate(grading.gradedAt || session.gradedAt || Date.now(), lang()) }))}</span>
         </div>
         <div class="review-list">${reviewMarkup}</div>
       </section>
 
       <div class="results-footer-actions">
-        <button type="button" class="btn btn-primary" data-action="study-again">${icon('refresh', { size: 16 })} Study this subject again</button>
-        <button type="button" class="btn btn-ghost" data-action="new-session">Start a new subject</button>
+        <button type="button" class="btn btn-primary" data-action="study-again">${icon('refresh', { size: 16 })} ${escapeHtml(r.studyAgain)}</button>
+        <button type="button" class="btn btn-ghost" data-action="new-session">${escapeHtml(m.common.newSubject)}</button>
       </div>
     </main>
   </div>`;
 
-  document.title = `${grading.percentage}% · ${grading.gradeLabel} — ${APP_NAME}`;
+  document.title = fmt(r.docTitle, { percentage: grading.percentage, label: gradeLabel });
 }
 
 function downloadReport() {
   const session = state.session;
   if (!session?.grading) return;
-  const markdown = buildReportMarkdown(session);
+  const markdown = buildReportMarkdown(session, lang());
   const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' });
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
@@ -1545,101 +1623,240 @@ function downloadReport() {
   link.click();
   link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1500);
-  showToast('Report downloaded.');
+  showToast(messages().toasts.reportDownloaded);
 }
 
 /* -------------------------------------------------------------------------- */
 /*                              Dialogs & settings                            */
 /* -------------------------------------------------------------------------- */
 
-function fillSettingsForm() {
-  const settings = state.settings;
-  settingsApiKey.value = settings.apiKey;
-  settingsModel.value = settings.model;
-  settingsKeywordCount.value = String(settings.keywordCount);
-  settingsStudyMinutes.value = String(settings.studyMinutes);
-  settingsTestMinutes.value = String(settings.testMinutes);
-  settingsShortCount.value = String(settings.shortCount);
-  settingsLongCount.value = String(settings.longCount);
-  settingsApiKey.type = 'password';
-  toggleKeyButton.textContent = 'Show';
-  toggleKeyButton.setAttribute('aria-pressed', 'false');
-  settingsError.hidden = true;
-  settingsError.textContent = '';
-  settingsKeyStatus.hidden = true;
-  settingsKeyStatus.textContent = '';
-  settingsKeyStatus.className = 'key-status';
-  settingsNotice.hidden = true;
-  settingsNotice.textContent = '';
+function fieldValue(id) {
+  return byId(id)?.value ?? '';
 }
 
-function openSettings({ focusKey = false, notice = '' } = {}) {
-  fillSettingsForm();
-  if (notice) {
-    settingsNotice.textContent = notice;
-    settingsNotice.hidden = false;
-  }
-  if (!settingsDialog.open) settingsDialog.showModal();
-  requestAnimationFrame(() => {
-    settingsApiKey.focus();
-    if (!focusKey) settingsApiKey.select();
+function formLanguage() {
+  const select = byId('setting-language');
+  return normalizeLanguage(select ? select.value : lang());
+}
+
+function showKeyStatus(kind, message) {
+  const status = byId('settings-key-status');
+  if (!status) return;
+  status.hidden = false;
+  status.className = `key-status ${kind}`;
+  status.textContent = message;
+}
+
+function hideKeyStatus() {
+  const status = byId('settings-key-status');
+  if (!status) return;
+  status.hidden = true;
+  status.textContent = '';
+  status.className = 'key-status';
+}
+
+function paintUsagePanel(language = undefined) {
+  const panel = byId('usage-panel');
+  if (!panel) return;
+  const uiLanguage = language ?? (settingsDialog.open ? formLanguage() : lang());
+  panel.innerHTML = usagePanelMarkup({
+    language: uiLanguage,
+    status: state.usage.status,
+    usage: state.usage.data,
+    error: state.usage.error,
+    updatedAt: state.usage.updatedAt,
+    refreshing: state.usage.refreshing,
   });
+}
+
+async function fetchUsageForKey({ apiKey, showKeyStatus: updateKeyStatus = false }) {
+  const key = String(apiKey ?? '').trim();
+  if (!key) {
+    state.usage = { status: 'empty', data: null, key: '', error: '', updatedAt: null, refreshing: false };
+    paintUsagePanel(formLanguage());
+    if (updateKeyStatus) showKeyStatus('error', getMessages(formLanguage()).settings.keyEnterFirst);
+    return;
+  }
+  const token = ++state.usageToken;
+  state.usage = { status: 'loading', data: null, key, error: '', updatedAt: null, refreshing: true };
+  paintUsagePanel(formLanguage());
+  if (updateKeyStatus) showKeyStatus('info', getMessages(formLanguage()).settings.keyChecking);
+  try {
+    const info = await validateApiKey({ apiKey: key });
+    if (token !== state.usageToken) return;
+    state.usage = { status: 'ready', data: info, key, error: '', updatedAt: Date.now(), refreshing: false };
+    paintUsagePanel(formLanguage());
+    if (updateKeyStatus) {
+      const ui = getMessages(formLanguage());
+      const label = info.label ? fmt(ui.settings.keyValidWithLabel, { label: info.label }) : ui.settings.keyValid;
+      showKeyStatus('success', label);
+    }
+  } catch (error) {
+    if (token !== state.usageToken) return;
+    const uiLanguage = formLanguage();
+    const message = describeAIError(error, uiLanguage);
+    state.usage = { status: 'error', data: null, key, error: message, updatedAt: null, refreshing: false };
+    paintUsagePanel(uiLanguage);
+    if (updateKeyStatus) showKeyStatus('error', message);
+  }
 }
 
 async function testConnection() {
   if (state.testingConnection) return;
-  const apiKey = settingsApiKey.value.trim();
-  settingsError.hidden = true;
-  if (!apiKey) {
-    settingsKeyStatus.hidden = false;
-    settingsKeyStatus.className = 'key-status error';
-    settingsKeyStatus.textContent = 'Paste an OpenRouter API key first.';
-    settingsApiKey.focus();
+  const key = fieldValue('setting-api-key').trim();
+  hideSettingsError();
+  if (!key) {
+    showKeyStatus('error', getMessages(formLanguage()).settings.keyEnterFirst);
     return;
   }
   state.testingConnection = true;
-  testKeyButton.disabled = true;
-  testKeyButton.textContent = 'Testing…';
-  settingsKeyStatus.hidden = false;
-  settingsKeyStatus.className = 'key-status info';
-  settingsKeyStatus.textContent = 'Checking the key with OpenRouter…';
-  try {
-    const result = await validateApiKey({ apiKey });
-    const label = result.label ? ` (${result.label})` : '';
-    settingsKeyStatus.className = 'key-status success';
-    settingsKeyStatus.textContent = `Key is valid${label}. Remember to click Save settings.`;
-  } catch (error) {
-    settingsKeyStatus.className = 'key-status error';
-    settingsKeyStatus.textContent = describeAIError(error);
-  } finally {
-    state.testingConnection = false;
-    testKeyButton.disabled = false;
-    testKeyButton.textContent = 'Test key';
+  const button = byId('test-key-btn');
+  if (button) {
+    button.disabled = true;
+    button.textContent = getMessages(formLanguage()).settings.testing;
+  }
+  await fetchUsageForKey({ apiKey: key, showKeyStatus: true });
+  state.testingConnection = false;
+  const btn = byId('test-key-btn');
+  if (btn) {
+    btn.disabled = false;
+    btn.textContent = getMessages(formLanguage()).settings.testKey;
   }
 }
 
-async function saveSettingsFromForm() {
-  settingsError.hidden = true;
-  const input = {
-    apiKey: settingsApiKey.value,
-    model: settingsModel.value,
-    keywordCount: settingsKeywordCount.value,
-    studyMinutes: settingsStudyMinutes.value,
-    testMinutes: settingsTestMinutes.value,
-    shortCount: settingsShortCount.value,
-    longCount: settingsLongCount.value,
+async function refreshUsageFromForm() {
+  hideSettingsError();
+  const key = fieldValue('setting-api-key').trim();
+  await fetchUsageForKey({ apiKey: key, showKeyStatus: true });
+}
+
+function hideSettingsError() {
+  const error = byId('settings-error');
+  if (!error) return;
+  error.hidden = true;
+  error.textContent = '';
+}
+
+function fillSettingsForm() {
+  const settings = state.settings;
+  const m = messages();
+  const setValue = (id, value) => {
+    const element = byId(id);
+    if (element) element.value = value;
   };
-  const result = validateSettingsInput(input);
+  setValue('setting-language', settings.language);
+  setValue('setting-reasoning', settings.reasoningEffort);
+  setValue('setting-api-key', settings.apiKey);
+  setValue('setting-model', settings.model);
+  setValue('setting-keyword-count', String(settings.keywordCount));
+  setValue('setting-study-minutes', String(settings.studyMinutes));
+  setValue('setting-test-minutes', String(settings.testMinutes));
+  setValue('setting-short-count', String(settings.shortCount));
+  setValue('setting-long-count', String(settings.longCount));
+  const keyInput = byId('setting-api-key');
+  if (keyInput) keyInput.type = 'password';
+  const toggle = byId('toggle-key-btn');
+  if (toggle) {
+    toggle.textContent = m.settings.show;
+    toggle.setAttribute('aria-pressed', 'false');
+  }
+  hideSettingsError();
+  hideKeyStatus();
+}
+
+function openSettings({ focusKey = false, notice = '' } = {}) {
+  state.usageToken += 1;
+  state.usage = { status: 'empty', data: null, key: '', error: '', updatedAt: null, refreshing: false };
+  settingsDialog.innerHTML = settingsFormMarkup(lang(), { notice });
+  fillSettingsForm();
+  paintUsagePanel(lang());
+  if (!settingsDialog.open) settingsDialog.showModal();
+  requestAnimationFrame(() => {
+    const keyInput = byId('setting-api-key');
+    if (keyInput) {
+      keyInput.focus();
+      if (!focusKey) keyInput.select();
+    }
+  });
+  if (state.settings.apiKey) fetchUsageForKey({ apiKey: state.settings.apiKey, showKeyStatus: false });
+}
+
+/** Live-preview the selected language inside the open settings dialog. */
+function rerenderSettingsForLanguage(selectedRaw) {
+  const selected = normalizeLanguage(selectedRaw);
+  const captured = {
+    reasoning: fieldValue('setting-reasoning'),
+    apiKey: fieldValue('setting-api-key'),
+    model: fieldValue('setting-model'),
+    keywordCount: fieldValue('setting-keyword-count'),
+    studyMinutes: fieldValue('setting-study-minutes'),
+    testMinutes: fieldValue('setting-test-minutes'),
+    shortCount: fieldValue('setting-short-count'),
+    longCount: fieldValue('setting-long-count'),
+  };
+  const revealKey = byId('setting-api-key')?.type === 'text';
+  const hasNotice = Boolean(byId('settings-notice'));
+  const notice = hasNotice
+    ? (state.pendingStart ? getMessages(selected).settings.noticePending : byId('settings-notice').textContent)
+    : '';
+  settingsDialog.innerHTML = settingsFormMarkup(selected, { notice });
+  const setValue = (id, value) => {
+    const element = byId(id);
+    if (element) element.value = value;
+  };
+  setValue('setting-language', selected);
+  setValue('setting-reasoning', captured.reasoning);
+  setValue('setting-api-key', captured.apiKey);
+  setValue('setting-model', captured.model);
+  setValue('setting-keyword-count', captured.keywordCount);
+  setValue('setting-study-minutes', captured.studyMinutes);
+  setValue('setting-test-minutes', captured.testMinutes);
+  setValue('setting-short-count', captured.shortCount);
+  setValue('setting-long-count', captured.longCount);
+  if (revealKey) {
+    const keyInput = byId('setting-api-key');
+    const toggle = byId('toggle-key-btn');
+    if (keyInput) keyInput.type = 'text';
+    if (toggle) {
+      toggle.textContent = getMessages(selected).settings.hide;
+      toggle.setAttribute('aria-pressed', 'true');
+    }
+  }
+  if (state.usage.status === 'error') {
+    state.usageToken += 1;
+    state.usage = { status: 'empty', data: null, key: '', error: '', updatedAt: null, refreshing: false };
+  }
+  paintUsagePanel(selected);
+  requestAnimationFrame(() => byId('setting-language')?.focus());
+}
+
+async function saveSettingsFromForm() {
+  hideSettingsError();
+  const input = {
+    language: fieldValue('setting-language'),
+    reasoningEffort: fieldValue('setting-reasoning'),
+    apiKey: fieldValue('setting-api-key'),
+    model: fieldValue('setting-model'),
+    keywordCount: fieldValue('setting-keyword-count'),
+    studyMinutes: fieldValue('setting-study-minutes'),
+    testMinutes: fieldValue('setting-test-minutes'),
+    shortCount: fieldValue('setting-short-count'),
+    longCount: fieldValue('setting-long-count'),
+  };
+  const result = validateSettingsInput(input, input.language);
   if (!result.valid) {
-    settingsError.textContent = result.errors.join(' ');
-    settingsError.hidden = false;
-    settingsError.scrollIntoView({ block: 'nearest' });
+    const error = byId('settings-error');
+    if (error) {
+      error.textContent = result.errors.join(' ');
+      error.hidden = false;
+      error.scrollIntoView({ block: 'nearest' });
+    }
     return;
   }
   state.settings = result.settings;
+  applyDocumentLanguage();
   await saveValue(STORAGE_KEYS.settings, state.settings);
-  // If keywords are still being generated, saving settings cancels that
-  // in-flight request and returns to the setup screen with the new defaults.
+  state.usageToken += 1;
   if (!state.session && state.starting) {
     state.startToken += 1;
     state.starting = false;
@@ -1648,27 +1865,34 @@ async function saveSettingsFromForm() {
   const subjectToStart = state.draftSubject;
   state.pendingStart = false;
   if (settingsDialog.open) settingsDialog.close('saved');
-  showToast('Settings saved.');
+  showToast(messages().toasts.settingsSaved);
 
   if (!state.session) {
     state.setupError = null;
     renderSetup();
-    if (shouldStart) {
-      startSession(subjectToStart);
-    }
+    if (shouldStart) startSession(subjectToStart);
     return;
   }
-  // An active session keeps its running timers. New settings apply to future
-  // sessions; question counts apply the next time a test is generated.
+  rerenderActiveStage();
 }
 
-function confirmAction({ title, message, confirmLabel = 'Confirm', cancelLabel = 'Cancel', tone = 'primary' }) {
+function rerenderActiveStage() {
+  const session = state.session;
+  if (!session) return;
+  if (session.stage === STAGES.studying) renderStudy();
+  else if (session.stage === STAGES.testing) renderTesting();
+  else if (session.stage === STAGES.results) renderResults();
+  else if (session.stage === STAGES.generatingTest && session.error) renderGenerationError();
+  else if (session.stage === STAGES.grading && session.error) renderGradingError();
+}
+
+function confirmAction({ title, message, confirmLabel, cancelLabel = '', tone = 'primary' }) {
   return new Promise((resolve) => {
     state.confirmResolver = resolve;
     confirmTitle.textContent = title;
     confirmMessage.textContent = message;
     confirmOk.textContent = confirmLabel;
-    confirmCancel.textContent = cancelLabel;
+    confirmCancel.textContent = cancelLabel || messages().common.cancel;
     confirmOk.className = `btn ${tone === 'danger' ? 'btn-danger' : 'btn-primary'}`;
     confirmDialog.showModal();
     confirmOk.focus();
@@ -1694,6 +1918,7 @@ async function resetToSetup({ prefill = '' } = {}) {
   state.starting = false;
   state.pendingStart = false;
   state.setupError = null;
+  state.openQuestionFor = null;
   stopLoaderRotation();
   persistSessionSoon.cancel();
   persistDraftSoon.cancel();
@@ -1701,6 +1926,7 @@ async function resetToSetup({ prefill = '' } = {}) {
   state.draftSubject = prefill;
   if (moveDialog.open) moveDialog.close();
   if (settingsDialog.open) settingsDialog.close('cancel');
+  if (confirmDialog.open) settleConfirm(false);
   await clearAllAlarms();
   await removeValue(STORAGE_KEYS.session);
   if (prefill) await saveValue(STORAGE_KEYS.draftSubject, prefill);
@@ -1711,23 +1937,20 @@ async function resetToSetup({ prefill = '' } = {}) {
 
 async function handleNewSession() {
   const session = state.session;
-  if (!session) {
-    await resetToSetup({ prefill: '' });
-    return;
-  }
-  if (session.stage === STAGES.results) {
+  const m = messages();
+  if (!session || session.stage === STAGES.results) {
     await resetToSetup({ prefill: '' });
     return;
   }
   const confirmed = await confirmAction({
-    title: 'Start over?',
-    message: 'This clears the current timer, notes, chunks, and any generated test. Your subject stays filled in so you can begin a fresh sprint.',
-    confirmLabel: 'Start over',
+    title: m.confirm.startOverTitle,
+    message: m.confirm.startOverMessage,
+    confirmLabel: m.confirm.startOverConfirm,
     tone: 'danger',
   });
   if (!confirmed) return;
   await resetToSetup({ prefill: session.subject });
-  showToast('Session cleared. Your subject is ready for a fresh sprint.');
+  showToast(messages().toasts.sessionCleared);
 }
 
 async function handleStudyAgain() {
@@ -1737,6 +1960,72 @@ async function handleStudyAgain() {
   await resetToSetup({ prefill: subject });
   const subjectInput = document.getElementById('subject');
   if (subjectInput) subjectInput.focus();
+}
+
+/* -------------------------------------------------------------------------- */
+/*                     Popup start requests & live settings                   */
+/* -------------------------------------------------------------------------- */
+
+function isValidStartRequest(request) {
+  return Boolean(request && typeof request === 'object' && typeof request.id === 'string' && request.id && typeof request.subject === 'string' && request.subject.trim());
+}
+
+async function launchRequestedSession(subjectInput) {
+  const subject = normalizeWhitespace(subjectInput).slice(0, 120);
+  if (!subject) return;
+  state.startToken += 1;
+  state.generationToken += 1;
+  state.gradingToken += 1;
+  state.timerBusy = false;
+  state.starting = false;
+  state.pendingStart = false;
+  state.setupError = null;
+  state.openQuestionFor = null;
+  stopLoaderRotation();
+  persistSessionSoon.cancel();
+  persistDraftSoon.cancel();
+  if (moveDialog.open) moveDialog.close();
+  if (confirmDialog.open) settleConfirm(false);
+  if (settingsDialog.open) settingsDialog.close('cancel');
+  state.session = null;
+  state.draftSubject = subject;
+  await clearAllAlarms();
+  await removeValue(STORAGE_KEYS.session);
+  await saveValue(STORAGE_KEYS.draftSubject, subject);
+  await startSession(subject);
+}
+
+async function handleStartRequest(request) {
+  if (!isValidStartRequest(request)) return;
+  if (state.lastStartRequestId === request.id) return;
+  state.lastStartRequestId = request.id;
+  await removeValue(STORAGE_KEYS.startRequest);
+  await launchRequestedSession(request.subject);
+}
+
+function applyExternalSettings(raw) {
+  state.settings = sanitizeSettings(raw);
+  applyDocumentLanguage();
+  if (settingsDialog.open) return;
+  if (state.starting) return;
+  if (!state.session) {
+    if (moveDialog.open) return;
+    renderSetup();
+    return;
+  }
+  const session = state.session;
+  if (session.stage === STAGES.generatingTest && !session.error) return;
+  if (session.stage === STAGES.grading && !session.error) return;
+  rerenderActiveStage();
+}
+
+function handleStorageChange(changes, area) {
+  if (area !== 'local') return;
+  if (changes[STORAGE_KEYS.settings]) applyExternalSettings(changes[STORAGE_KEYS.settings].newValue);
+  const requestChange = changes[STORAGE_KEYS.startRequest];
+  if (requestChange && requestChange.newValue) {
+    handleStartRequest(requestChange.newValue).catch((error) => console.warn('Blindmap Helper: could not start the requested session.', error));
+  }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1752,43 +2041,36 @@ async function resumeSession() {
   }
 
   if (session.stage === STAGES.studying) {
-    if (isTimerExpired(session.studyTimer, now)) {
-      await beginTestGeneration();
-    } else {
+    if (isTimerExpired(session.studyTimer, now)) await beginTestGeneration();
+    else {
       renderStudy();
       await syncAlarms();
     }
     return;
   }
-
   if (session.stage === STAGES.generatingTest) {
     if (session.error) renderGenerationError();
     else await beginTestGeneration({ retry: true });
     return;
   }
-
   if (session.stage === STAGES.testing) {
-    if (isTimerExpired(session.testTimer, now)) {
-      await submitTest(true);
-    } else {
+    if (isTimerExpired(session.testTimer, now)) await submitTest(true);
+    else {
       renderTesting();
       await syncAlarms();
     }
     return;
   }
-
   if (session.stage === STAGES.grading) {
     if (session.error) renderGradingError();
     else await ensureGraded();
     return;
   }
-
   if (session.stage === STAGES.results) {
     await syncAlarms();
     renderResults();
     return;
   }
-
   renderSetup();
 }
 
@@ -1801,6 +2083,7 @@ function handleActionClick(event) {
   if (!target) return;
   const action = target.dataset.action;
   if (Date.now() < state.suppressClickUntil && ['add-chunk', 'open-move'].includes(action)) return;
+  const m = messages();
 
   switch (action) {
     case 'open-settings':
@@ -1810,14 +2093,21 @@ function handleActionClick(event) {
       if (settingsDialog.open) settingsDialog.close('cancel');
       break;
     case 'toggle-key': {
-      const showing = settingsApiKey.type === 'text';
-      settingsApiKey.type = showing ? 'password' : 'text';
-      toggleKeyButton.textContent = showing ? 'Show' : 'Hide';
-      toggleKeyButton.setAttribute('aria-pressed', String(!showing));
+      const keyInput = byId('setting-api-key');
+      const toggle = byId('toggle-key-btn');
+      if (!keyInput || !toggle) break;
+      const ui = getMessages(formLanguage());
+      const showing = keyInput.type === 'text';
+      keyInput.type = showing ? 'password' : 'text';
+      toggle.textContent = showing ? ui.settings.show : ui.settings.hide;
+      toggle.setAttribute('aria-pressed', String(!showing));
       break;
     }
     case 'test-key':
       testConnection();
+      break;
+    case 'refresh-usage':
+      refreshUsageFromForm();
       break;
     case 'use-suggestion': {
       const subject = target.dataset.subject ?? '';
@@ -1859,6 +2149,9 @@ function handleActionClick(event) {
       break;
     case 'move-to':
       moveToDestination(target.dataset.keywordId, target.dataset.columnId);
+      break;
+    case 'open-question-form':
+      setQuestionFormOpen(target.dataset.keywordId);
       break;
     case 'toggle-question': {
       const session = state.session;
@@ -1904,10 +2197,8 @@ function handleActionClick(event) {
       break;
     case 'nav-home':
       event.preventDefault();
-      if (state.session) {
-        handleNewSession();
-      } else {
-        // Clicking the brand while keywords are loading cancels that request.
+      if (state.session) handleNewSession();
+      else {
         state.startToken += 1;
         state.starting = false;
         renderSetup();
@@ -1921,11 +2212,16 @@ function handleActionClick(event) {
 async function confirmFinishStudy() {
   const session = state.session;
   if (!session || session.stage !== STAGES.studying) return;
+  const m = messages();
   const stats = getStats(session);
   const confirmed = await confirmAction({
-    title: 'Finish the sprint and build your test?',
-    message: `You have ${pluralize(stats.questionCount, 'question')} (${stats.answeredCount} green) and ${pluralize(stats.chunkCount, 'chunk')}. The study timer will stop and the AI will write your retrieval test.`,
-    confirmLabel: 'Finish & build test',
+    title: m.confirm.finishTitle,
+    message: fmt(m.confirm.finishMessage, {
+      questions: countQuestions(m, stats.questionCount),
+      green: stats.answeredCount,
+      chunks: countChunks(m, stats.chunkCount),
+    }),
+    confirmLabel: m.confirm.finishConfirm,
   });
   if (!confirmed || state.session !== session || session.stage !== STAGES.studying) return;
   await beginTestGeneration();
@@ -1934,7 +2230,6 @@ async function confirmFinishStudy() {
 function handleSubmit(event) {
   const form = event.target;
   if (!(form instanceof HTMLFormElement)) return;
-
   if (form.id === 'start-form') {
     event.preventDefault();
     startSession(state.draftSubject);
@@ -1956,6 +2251,14 @@ function handleSubmit(event) {
   }
 }
 
+function handleChange(event) {
+  const target = event.target;
+  if (!(target instanceof HTMLElement)) return;
+  if (target.id === 'setting-language' && settingsDialog.open) {
+    rerenderSettingsForLanguage(target.value);
+  }
+}
+
 function handleInput(event) {
   const target = event.target;
   if (!(target instanceof HTMLElement)) return;
@@ -1969,14 +2272,22 @@ function handleInput(event) {
     return;
   }
 
+  if (target.id === 'setting-api-key') {
+    hideKeyStatus();
+    const value = target.value.trim();
+    if (state.usage.key && state.usage.key !== value) {
+      state.usageToken += 1;
+      state.usage = { status: 'empty', data: null, key: '', error: '', updatedAt: null, refreshing: false };
+      paintUsagePanel();
+    }
+    return;
+  }
+
   if (target.matches('[data-role="new-question-input"]')) {
     autoGrow(target);
     return;
   }
-
-  if (target.matches('[data-role="new-keyword-input"]')) {
-    return;
-  }
+  if (target.matches('[data-role="new-keyword-input"]')) return;
 
   if (target.matches('[data-role="question-text"]')) {
     const session = state.session;
@@ -2008,6 +2319,22 @@ function handleInput(event) {
 function handleFocusOut(event) {
   const target = event.target;
   if (!(target instanceof HTMLElement)) return;
+
+  if (target.matches('[data-role="new-question-input"]')) {
+    if (!target.value.trim()) {
+      const card = target.closest('.keyword-card');
+      // Defer closing so clicking the "+" button on another card is not lost
+      // when the previous form collapses between mousedown and mouseup.
+      setTimeout(() => {
+        if (!card || !card.isConnected) return;
+        const currentInput = card.querySelector('[data-role="new-question-input"]');
+        if (document.activeElement === currentInput) return;
+        if (currentInput && !currentInput.value.trim()) closeQuestionForm(card);
+      }, 0);
+    }
+    return;
+  }
+
   const session = state.session;
   if (!session) return;
 
@@ -2038,9 +2365,14 @@ function handleFocusOut(event) {
 }
 
 function handleKeyDown(event) {
-  if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
   const target = event.target;
   if (!(target instanceof HTMLElement)) return;
+
+  if (event.key === 'Escape' && target.matches('[data-role="new-question-input"]')) {
+    target.blur();
+    return;
+  }
+  if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
 
   if (target.matches('[data-role="new-question-input"]')) {
     event.preventDefault();
@@ -2076,6 +2408,7 @@ function autoGrowAll(root = document) {
 function bindStaticEvents() {
   document.addEventListener('click', handleActionClick);
   document.addEventListener('submit', handleSubmit);
+  document.addEventListener('change', handleChange);
   document.addEventListener('input', handleInput);
   document.addEventListener('focusout', handleFocusOut);
   document.addEventListener('keydown', handleKeyDown);
@@ -2089,14 +2422,13 @@ function bindStaticEvents() {
   settingsDialog.addEventListener('click', (event) => {
     if (event.target === settingsDialog) settingsDialog.close('cancel');
   });
-  settingsDialog.addEventListener('close', () => {
-    state.pendingStart = false;
-    settingsApiKey.type = 'password';
-    toggleKeyButton.textContent = 'Show';
-    toggleKeyButton.setAttribute('aria-pressed', 'false');
-  });
   settingsDialog.addEventListener('cancel', () => {
     state.pendingStart = false;
+    state.usageToken += 1;
+  });
+  settingsDialog.addEventListener('close', () => {
+    state.pendingStart = false;
+    state.usageToken += 1;
   });
 
   moveDialog.addEventListener('click', (event) => {
@@ -2113,12 +2445,13 @@ function bindStaticEvents() {
     if (event.target === confirmDialog) settleConfirm(false);
   });
 
+  if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
+    chrome.storage.onChanged.addListener(handleStorageChange);
+  }
+
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') {
-      flushPendingWrites();
-    } else {
-      tick();
-    }
+    if (document.visibilityState === 'hidden') flushPendingWrites();
+    else tick();
   });
   window.addEventListener('pagehide', flushPendingWrites);
 }
@@ -2129,17 +2462,29 @@ function bindStaticEvents() {
 
 async function init() {
   bindStaticEvents();
-  const [rawSettings, rawSession, rawDraft] = await Promise.all([
+  const [rawSettings, rawSession, rawDraft, rawRequest] = await Promise.all([
     loadValue(STORAGE_KEYS.settings, null),
     loadValue(STORAGE_KEYS.session, null),
     loadValue(STORAGE_KEYS.draftSubject, ''),
+    loadValue(STORAGE_KEYS.startRequest, null),
   ]);
   state.settings = sanitizeSettings(rawSettings);
+  applyDocumentLanguage();
   state.draftSubject = typeof rawDraft === 'string' ? rawDraft : '';
+
+  const request = isValidStartRequest(rawRequest) ? rawRequest : null;
+  if (rawRequest && !request) await removeValue(STORAGE_KEYS.startRequest);
+
+  if (request) {
+    state.session = null;
+    setInterval(tick, 250);
+    await handleStartRequest(request);
+    return;
+  }
+
   const restored = restoreSession(rawSession, Date.now());
-  if (restored) {
-    state.session = restored;
-  } else {
+  if (restored) state.session = restored;
+  else {
     if (rawSession) await removeValue(STORAGE_KEYS.session);
     state.session = null;
   }
@@ -2150,5 +2495,6 @@ async function init() {
 
 init().catch((error) => {
   console.error('Blindmap Helper failed to start.', error);
-  app.innerHTML = `<main class="state-page container"><div class="state-card error-card"><h1>Blindmap Helper hit an unexpected error.</h1><p class="state-message">Reload this page to try again. If it keeps happening, remove and reload the extension.</p></div></main>`;
+  const m = getMessages(state.settings.language);
+  app.innerHTML = `<main class="state-page container"><div class="state-card error-card"><h1>${escapeHtml(m.errors.ui.fatalTitle)}</h1><p class="state-message">${escapeHtml(m.errors.ui.fatalBody)}</p></div></main>`;
 });
