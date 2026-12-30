@@ -407,7 +407,6 @@ function renderSetup() {
     )
     .join('');
 
-  const ahmniLink = `<a href="https://www.youtube.com/watch?v=Mgk0I6o5UG0" target="_blank" rel="noreferrer">${escapeHtml(m.setup.methodAhmni)}</a>`;
   const methodLink = `<a href="https://github.com/Pogatory/blindmap-helper#the-method" target="_blank" rel="noreferrer">${escapeHtml(m.setup.methodLink)}</a>`;
 
   app.innerHTML = `<div class="setup-page">
@@ -479,7 +478,7 @@ function renderSetup() {
         <div class="how-grid">${stepsMarkup}</div>
         <div class="method-note">
           <span class="method-badge">TLS</span>
-          <p>${fmt(m.setup.methodNote, { ahmni: ahmniLink, method: methodLink })}</p>
+          <p>${fmt(m.setup.methodNote, { method: methodLink })}</p>
         </div>
       </section>
     </main>
