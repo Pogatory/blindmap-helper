@@ -131,7 +131,7 @@ function homeMarkup(m) {
   </main>
   <footer class="popup-footer">
     <button type="button" class="popup-link" data-action="open-workspace">${icon('external', { size: 12 })} ${escapeHtml(m.popup.footerOpen)}</button>
-    <span class="popup-footer-version">v1.2</span>
+    <span class="popup-footer-version">v1.3</span>
   </footer>`;
 }
 
@@ -242,6 +242,9 @@ function fillSettingsForm() {
   setValue('setting-test-minutes', String(s.testMinutes));
   setValue('setting-short-count', String(s.shortCount));
   setValue('setting-long-count', String(s.longCount));
+  setValue('setting-flashcard-format', s.flashcardFormat);
+  const retrievalToggle = byId('setting-retrieval-enabled');
+  if (retrievalToggle) retrievalToggle.checked = Boolean(s.retrievalEnabled);
   const keyInput = byId('setting-api-key');
   if (keyInput) keyInput.type = 'password';
   const toggle = byId('toggle-key-btn');
@@ -359,6 +362,8 @@ async function savePopupSettings() {
     testMinutes: fieldValue('setting-test-minutes'),
     shortCount: fieldValue('setting-short-count'),
     longCount: fieldValue('setting-long-count'),
+    retrievalEnabled: Boolean(byId('setting-retrieval-enabled')?.checked),
+    flashcardFormat: fieldValue('setting-flashcard-format'),
   };
   const result = validateSettingsInput(input, input.language);
   if (!result.valid) {
@@ -421,6 +426,8 @@ function previewSettingsLanguage(selectedRaw) {
     testMinutes: fieldValue('setting-test-minutes'),
     shortCount: fieldValue('setting-short-count'),
     longCount: fieldValue('setting-long-count'),
+    retrievalEnabled: Boolean(byId('setting-retrieval-enabled')?.checked),
+    flashcardFormat: fieldValue('setting-flashcard-format'),
   };
   const revealKey = byId('setting-api-key')?.type === 'text';
   state.settings = { ...state.settings, language: selected };
@@ -442,6 +449,9 @@ function previewSettingsLanguage(selectedRaw) {
   setValue('setting-test-minutes', captured.testMinutes);
   setValue('setting-short-count', captured.shortCount);
   setValue('setting-long-count', captured.longCount);
+  setValue('setting-flashcard-format', captured.flashcardFormat);
+  const retrievalToggle = byId('setting-retrieval-enabled');
+  if (retrievalToggle) retrievalToggle.checked = captured.retrievalEnabled;
   if (revealKey) {
     const keyInput = byId('setting-api-key');
     const toggle = byId('toggle-key-btn');

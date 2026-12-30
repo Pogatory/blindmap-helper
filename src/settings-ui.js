@@ -90,7 +90,23 @@ export function settingsFieldsMarkup(language = 'en') {
 
     <div class="settings-section-label">${escapeHtml(s.sectionLabel)}</div>
     <div class="settings-grid">${numericFields}</div>
-    <p class="hint settings-grid-hint">${escapeHtml(s.hints.grid)}</p>`;
+    <p class="hint settings-grid-hint">${escapeHtml(s.hints.grid)}</p>
+
+    <div class="settings-section-label">${escapeHtml(s.retrievalSectionLabel)}</div>
+    <div class="settings-pair">
+      <div class="field">
+        <label class="checkbox-label" for="setting-retrieval-enabled">
+          <input id="setting-retrieval-enabled" type="checkbox" />
+          ${escapeHtml(s.fields.retrievalEnabled)}
+        </label>
+        <p class="hint">${escapeHtml(s.hints.retrievalEnabled)}</p>
+      </div>
+      <div class="field">
+        <label for="setting-flashcard-format">${escapeHtml(s.fields.flashcardFormat)}</label>
+        <input id="setting-flashcard-format" type="text" autocomplete="off" spellcheck="false" placeholder="${escapeHtml(DEFAULT_SETTINGS.flashcardFormat)}" />
+        <p class="hint">${escapeHtml(s.hints.flashcardFormat)}</p>
+      </div>
+    </div>`;
 }
 
 /** Full form body for the app's settings dialog. */

@@ -6,6 +6,8 @@ export const STORAGE_KEYS = {
   savedSessions: 'blindmap.saved-sessions.v1',
   draftSubject: 'blindmap.draft-subject.v1',
   startRequest: 'blindmap.start-request.v1',
+  history: 'blindmap.history.v1',
+  retrieval: 'blindmap.retrieval.v1',
 };
 
 export const ALARM_NAMES = {
@@ -31,6 +33,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
   testMinutes: 10,
   shortCount: 5,
   longCount: 2,
+  retrievalEnabled: true,
+  flashcardFormat: '{concept};{answer}',
 });
 
 export const SETTING_LIMITS = Object.freeze({
@@ -40,6 +44,10 @@ export const SETTING_LIMITS = Object.freeze({
   shortCount: { min: 3, max: 8 },
   longCount: { min: 1, max: 4 },
 });
+
+export const FLASHCARD_FORMAT_MAX_LENGTH = 200;
+export const RETRIEVAL_QUIZ_SECONDS = 300;
+export const MAX_HISTORY_SESSIONS = 50;
 
 export const SHORT_MARKS = 2;
 export const LONG_MARKS = 5;

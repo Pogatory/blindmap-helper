@@ -1,9 +1,25 @@
 import { ALARM_NAMES, APP_NAME, ERROR_KINDS, STAGES, STORAGE_KEYS } from './constants.js';
-import { generateKeywords, generateTest, gradeTest, generateKeywordDefinition, describeAIError, gradeKeyFor } from './ai.js';
+import { generateKeywords, generateTest, gradeTest, generateKeywordDefinition, generateFlashcards, describeAIError, gradeKeyFor } from './ai.js';
 import { validateApiKey } from './openrouter.js';
 import { sanitizeSettings, validateSettingsInput } from './settings.js';
 import { loadValue, saveValue, removeValue } from './storage.js';
 import { buildReportMarkdown } from './report.js';
+import {
+  computeStatistics,
+  buildAnkiExport,
+  collectGapSeeds,
+  createEmptyRetrieval,
+  dueCards,
+  mergeCards,
+  pickPracticeCards,
+  pickQuizCards,
+  RETRIEVAL_QUIZ_SECONDS,
+  recordCompletedSession,
+  replaceCards,
+  reviewCard,
+  sanitizeHistory,
+  sanitizeRetrieval,
+} from './retrieval.js';
 import { icon, LOGO_MARK, TRAFFIC_LIGHT } from './icons.js';
 import { fmt, getMessages, normalizeLanguage } from './i18n.js';
 import { settingsFormMarkup, usagePanelMarkup } from './settings-ui.js';
@@ -124,6 +140,11 @@ const state = {
   lastStartRequestId: null,
   usage: { status: 'empty', data: null, key: '', error: '', updatedAt: null, refreshing: false },
   usageToken: 0,
+  history: [],
+  retrieval: createEmptyRetrieval(),
+  retrievalQuiz: null,
+  retrievalBusy: false,
+  panel: null,
 };
 
 /* -------------------------------------------------------------------------- */
@@ -159,7 +180,7 @@ function formatMinutesLocal(minutes) {
 }
 
 function languageLabelForLoader() {
-  return lang() === 'fr' ? 'français' : 'English';
+  return lang() === 'fr' ? 'franÃ§ais' : 'English';
 }
 
 function applyDocumentLanguage() {
@@ -394,6 +415,8 @@ function renderSetup() {
       <span class="brand-link">${brandMarkup()}</span>
       <div class="nav-actions">
         <span class="nav-status ${hasKey ? 'is-on' : ''}"><i></i>${escapeHtml(hasKey ? m.setup.apiReadyTitle : m.setup.apiMissingTitle)}</span>
+        ${settings.retrievalEnabled ? `<button type="button" class="btn btn-ghost btn-sm" data-action="open-retrieval">${escapeHtml(m.common.retrieval)}</button>
+        <button type="button" class="btn btn-ghost btn-sm" data-action="open-stats">${escapeHtml(m.common.statistics)}</button>` : ''}
         <button type="button" class="icon-btn" data-action="open-settings" aria-label="${escapeHtml(m.common.openSettings)}" title="${escapeHtml(m.common.settings)}">${icon('gear', { size: 18 })}</button>
       </div>
     </header>
@@ -483,7 +506,7 @@ function renderSavedSessionsMarkup(m) {
       return `<article class="saved-session-card" data-saved-session="${escapeHtml(restored.id)}">
         <div class="saved-session-copy">
           <strong>${escapeHtml(restored.subject)}</strong>
-          <span>${escapeHtml(stageLabel)} � ${escapeHtml(when)} � ${escapeHtml(countQuestions(m, stats.questionCount))}</span>
+          <span>${escapeHtml(stageLabel)} · ${escapeHtml(when)} · ${escapeHtml(countQuestions(m, stats.questionCount))}</span>
         </div>
         <div class="saved-session-actions">
           <button type="button" class="btn btn-primary btn-sm" data-action="load-saved" data-session-id="${escapeHtml(restored.id)}">${escapeHtml(m.saved.resume)}</button>
@@ -672,9 +695,18 @@ function updatePauseButton(timer) {
 }
 
 function tick() {
+  const now = Date.now();
+  if (state.panel === 'quiz' && state.retrievalQuiz && !state.retrievalQuiz.finished) {
+    const remaining = state.retrievalQuiz.endsAt - now;
+    const clockEl = byId('retrieval-quiz-clock');
+    if (clockEl) clockEl.textContent = fmt(messages().retrieval.quiz.timeLeft, { clock: formatClock(remaining) });
+    if (remaining <= 0) {
+      finishRetrievalQuiz(true);
+      return;
+    }
+  }
   const session = state.session;
   if (!session) return;
-  const now = Date.now();
 
   if (session.stage === STAGES.studying && session.studyTimer) {
     updateTimerBar('study', session.studyTimer, now);
@@ -985,7 +1017,7 @@ function renderKeywordCardMarkup(keyword) {
     <div class="branch-panel" data-branch-panel>
       <div class="branch-list" data-branch-list>${branchItems}</div>
       <form class="add-branch-form" data-form="add-branch" data-keyword-id="${escapeHtml(keyword.id)}" novalidate>
-        <span class="branch-plus" aria-hidden="true">↳</span>
+        <span class="branch-plus" aria-hidden="true">â³</span>
         <input class="new-branch-input" data-role="new-branch-input" type="text" placeholder="${escapeHtml(m.study.addBranchPlaceholder)}" aria-label="${escapeHtml(fmt(m.study.addBranchAria, { keyword: keyword.text }))}" maxlength="120" autocomplete="off" spellcheck="false" />
         <button type="submit" class="sr-only">${escapeHtml(m.study.addBranchPlaceholder)}</button>
       </form>
@@ -2126,6 +2158,7 @@ async function ensureGraded() {
     session.stage = STAGES.results;
     session.error = null;
     await persistSessionNow();
+    await archiveCompletedSession(session);
     await syncAlarms();
     renderResults();
   } catch (error) {
@@ -2205,6 +2238,8 @@ function renderResults() {
       <span class="brand-link">${brandMarkup()}</span>
       <div class="nav-actions">
         <span class="nav-status is-on"><i></i>${escapeHtml(r.sessionComplete)}</span>
+        ${state.settings.retrievalEnabled ? `<button type="button" class="btn btn-ghost btn-sm" data-action="open-retrieval">${escapeHtml(m.common.retrieval)}</button>
+        <button type="button" class="btn btn-ghost btn-sm" data-action="open-stats">${escapeHtml(m.common.statistics)}</button>` : ''}
         <button type="button" class="btn btn-ghost btn-sm" data-action="new-session">${escapeHtml(m.common.newSubject)}</button>
       </div>
     </header>
@@ -2225,6 +2260,7 @@ function renderResults() {
             <button type="button" class="btn btn-primary" data-action="study-again">${icon('refresh', { size: 16 })} ${escapeHtml(r.studyAgain)}</button>
             <button type="button" class="btn btn-ghost" data-action="new-session">${escapeHtml(r.newSubject)}</button>
             <button type="button" class="btn btn-ghost" data-action="download-report">${icon('download', { size: 16 })} ${escapeHtml(r.downloadReport)}</button>
+            ${state.settings.retrievalEnabled ? `<button type="button" class="btn btn-ghost" data-action="add-gap-cards">${icon('sparkles', { size: 16 })} ${escapeHtml(m.retrieval.addFromGaps)}</button>` : ''}
           </div>
         </div>
       </section>
@@ -2285,6 +2321,473 @@ function downloadReport() {
   link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1500);
   showToast(messages().toasts.reportDownloaded);
+}
+
+/* -------------------------------------------------------------------------- */
+/*                          Retrieval & statistics                            */
+/* -------------------------------------------------------------------------- */
+
+async function saveHistory() {
+  await saveValue(STORAGE_KEYS.history, state.history);
+}
+
+async function saveRetrieval() {
+  await saveValue(STORAGE_KEYS.retrieval, sanitizeRetrieval(state.retrieval));
+}
+
+async function archiveCompletedSession(session) {
+  if (!session?.grading) return;
+  if (state.history.some((item) => item.id === session.id)) return;
+  state.history = recordCompletedSession(state.history, session);
+  await saveHistory();
+}
+
+function sessionPanelShouldReturnToStage() {
+  return Boolean(state.session && state.session.stage !== STAGES.setup);
+}
+
+function backFromPanel() {
+  state.panel = null;
+  state.retrievalQuiz = null;
+  if (sessionPanelShouldReturnToStage()) rerenderActiveStage();
+  else renderSetup();
+}
+
+function panelHeaderMarkup(m) {
+  return `<header class="landing-nav container">
+    <span class="brand-link">${brandMarkup()}</span>
+    <div class="nav-actions">
+      <button type="button" class="btn btn-ghost btn-sm" data-action="back-workspace">${escapeHtml(m.common.backToWorkspace)}</button>
+      <button type="button" class="icon-btn" data-action="open-settings" aria-label="${escapeHtml(m.common.openSettings)}" title="${escapeHtml(m.common.settings)}">${icon('gear', { size: 18 })}</button>
+    </div>
+  </header>`;
+}
+
+function dueDateText(card, language, t) {
+  if (card.dueAt <= Date.now()) return t.dueNow;
+  return fmt(t.dueOn, { date: formatDate(card.dueAt, language) });
+}
+
+function renderRetrieval() {
+  stopLoaderRotation();
+  hideDefinitionPopover();
+  state.panel = 'retrieval';
+  const m = messages();
+  const t = m.retrieval;
+  const now = Date.now();
+  const cards = state.retrieval.cards;
+  const due = dueCards(cards, now);
+  const mastered = cards.filter((card) => card.box >= 4).length;
+  const hasSeeds = collectGapSeeds(state.history).length > 0;
+  const nextDue = cards.length
+    ? cards.reduce((soonest, card) => Math.min(soonest, card.dueAt || 0), Infinity)
+    : Infinity;
+  const nothingDue = !due.length && cards.length > 0
+    ? `<p class="retrieval-note">${escapeHtml(fmt(t.nothingDue, { date: formatDate(nextDue, lang()) }))}</p>`
+    : '';
+  const cardsMarkup = cards.length
+    ? cards
+        .map(
+          (card) => `<article class="retrieval-card">
+            <div class="retrieval-card-top">
+              <strong>${escapeHtml(card.concept)}</strong>
+              <span class="retrieval-box">${escapeHtml(fmt(t.boxLabel, { box: card.box }))}</span>
+            </div>
+            <p>${escapeHtml(card.answer)}</p>
+            <div class="retrieval-card-meta">
+              ${card.subject ? `<span>${escapeHtml(card.subject)}</span>` : ''}
+              <span>${escapeHtml(dueDateText(card, lang(), t))}</span>
+            </div>
+          </article>`,
+        )
+        .join('')
+    : `<p class="retrieval-empty">${escapeHtml(t.cardsEmpty)}</p>`;
+
+  app.innerHTML = `<div class="results-page retrieval-page">
+    ${panelHeaderMarkup(m)}
+    <main class="results-main container">
+      <section class="results-hero retrieval-hero">
+        <div class="results-copy">
+          <p class="eyebrow">${escapeHtml(t.eyebrow)}</p>
+          <h1>${escapeHtml(t.title)}</h1>
+          <p class="hero-sub">${escapeHtml(t.lead)}</p>
+          <div class="retrieval-chips">
+            <span class="retrieval-chip">${escapeHtml(fmt(t.cardCount, { count: cards.length }))}</span>
+            <span class="retrieval-chip is-due">${escapeHtml(fmt(t.dueCount, { count: due.length }))}</span>
+            <span class="retrieval-chip">${escapeHtml(fmt(t.masteredCount, { count: mastered }))}</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="retrieval-panel">
+        <div class="retrieval-actions">
+          <button type="button" class="btn btn-primary" data-action="add-gap-cards" ${state.retrievalBusy || !hasSeeds ? 'disabled' : ''}>${icon('sparkles', { size: 16 })} ${escapeHtml(state.retrievalBusy ? t.adding : t.addFromGaps)}</button>
+          <button type="button" class="btn btn-primary" data-action="start-retrieval-quiz" ${!due.length ? 'disabled' : ''}>${icon('clock', { size: 16 })} ${escapeHtml(t.startQuiz)}</button>
+          <button type="button" class="btn btn-ghost" data-action="start-retrieval-practice" ${!cards.length ? 'disabled' : ''}>${escapeHtml(t.practiceAll)}</button>
+          <button type="button" class="btn btn-ghost" data-action="export-anki" ${!cards.length ? 'disabled' : ''}>${icon('download', { size: 16 })} ${escapeHtml(t.exportAnki)}</button>
+          <button type="button" class="btn btn-ghost" data-action="clear-retrieval-cards" ${!cards.length ? 'disabled' : ''}>${escapeHtml(t.clearCards)}</button>
+        </div>
+        ${!hasSeeds ? `<p class="retrieval-note">${escapeHtml(t.noGaps)}</p>` : ''}
+        ${nothingDue}
+        <form id="flashcard-format-form" class="retrieval-format" novalidate>
+          <label for="retrieval-format-input">${escapeHtml(t.formatLabel)}</label>
+          <div class="retrieval-format-row">
+            <input id="retrieval-format-input" type="text" value="${escapeHtml(state.settings.flashcardFormat)}" maxlength="200" spellcheck="false" />
+            <button type="submit" class="btn btn-ghost btn-sm">${escapeHtml(t.saveFormat)}</button>
+          </div>
+          <p class="hint">${escapeHtml(t.formatHint)}</p>
+        </form>
+      </section>
+
+      <section class="review-section" aria-labelledby="retrieval-cards-title">
+        <div class="section-heading">
+          <h2 id="retrieval-cards-title">${escapeHtml(t.cardsTitle)}</h2>
+          <span class="section-note">${escapeHtml(fmt(t.cardCount, { count: cards.length }))}</span>
+        </div>
+        ${cards.length ? `<div class="retrieval-card-list">${cardsMarkup}</div>` : cardsMarkup}
+      </section>
+    </main>
+  </div>`;
+  document.title = `${t.title} — ${APP_NAME}`;
+}
+
+async function addGapCards() {
+  if (state.retrievalBusy) return;
+  if (state.session?.grading) await archiveCompletedSession(state.session);
+  const m = messages();
+  const t = m.retrieval;
+  const seeds = collectGapSeeds(state.history);
+  if (!seeds.length) {
+    showToast(t.noGaps);
+    return;
+  }
+  state.retrievalBusy = true;
+  renderRetrieval();
+  let finalSeeds = seeds;
+  if (state.settings.apiKey) {
+    try {
+      const aiCards = await generateFlashcards({
+        seeds,
+        apiKey: state.settings.apiKey,
+        model: state.settings.model,
+        language: lang(),
+        reasoningEffort: state.settings.reasoningEffort,
+      });
+      if (aiCards.length) {
+        finalSeeds = aiCards.map((card, index) => ({
+          ...card,
+          subject: seeds[index]?.subject ?? seeds[0]?.subject ?? '',
+          sourceSessionId: seeds[index]?.sourceSessionId ?? seeds[0]?.sourceSessionId ?? '',
+        }));
+      }
+    } catch (error) {
+      console.warn('Blindmap Helper: AI flashcard generation failed, using local gaps.', error);
+      showToast(t.aiFallback);
+    }
+  }
+  state.retrieval = { cards: replaceCards(state.retrieval.cards, finalSeeds, Date.now()) };
+  await saveRetrieval();
+  state.retrievalBusy = false;
+  showToast(fmt(t.cardsAdded, { count: state.retrieval.cards.length }));
+  renderRetrieval();
+}
+
+async function clearRetrievalCards() {
+  const m = messages();
+  const confirmed = await confirmAction({
+    title: m.retrieval.clearTitle,
+    message: m.retrieval.clearMessage,
+    confirmLabel: m.retrieval.clearCards,
+    tone: 'danger',
+  });
+  if (!confirmed) return;
+  state.retrieval = createEmptyRetrieval();
+  await saveRetrieval();
+  renderRetrieval();
+}
+
+function exportAnkiCards() {
+  const cards = state.retrieval.cards;
+  if (!cards.length) return;
+  const content = buildAnkiExport(cards, state.settings.flashcardFormat);
+  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `blindmap-anki-${new Date().toISOString().slice(0, 10)}.txt`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
+  showToast(messages().retrieval.exportDone);
+}
+
+async function saveFlashcardFormat(form) {
+  const m = messages();
+  const raw = form.querySelector('input')?.value ?? '';
+  const validation = validateSettingsInput({ ...state.settings, flashcardFormat: raw }, state.settings.language);
+  if (!validation.valid) {
+    showToast(m.retrieval.formatInvalid);
+    return;
+  }
+  state.settings = { ...state.settings, flashcardFormat: validation.settings.flashcardFormat };
+  await saveValue(STORAGE_KEYS.settings, state.settings);
+  showToast(m.retrieval.formatSaved);
+  renderRetrieval();
+}
+
+function startRetrievalQuiz(practiceAll = false) {
+  const m = messages();
+  const t = m.retrieval;
+  const now = Date.now();
+  const cards = practiceAll ? pickPracticeCards(state.retrieval.cards, now) : pickQuizCards(state.retrieval.cards, now);
+  if (!cards.length) {
+    const nextDue = state.retrieval.cards.reduce((soonest, card) => Math.min(soonest, card.dueAt || 0), Infinity);
+    if (state.retrieval.cards.length && Number.isFinite(nextDue)) showToast(fmt(t.nothingDue, { date: formatDate(nextDue, lang()) }));
+    else showToast(t.quiz.noCards);
+    return;
+  }
+  state.retrievalQuiz = {
+    cards: cards.map((card) => card.id),
+    index: 0,
+    revealed: false,
+    userAnswer: '',
+    results: [],
+    startedAt: now,
+    endsAt: now + RETRIEVAL_QUIZ_SECONDS * 1000,
+    finished: false,
+  };
+  renderRetrievalQuiz();
+}
+
+function finishRetrievalQuiz(timedOut = false) {
+  const quiz = state.retrievalQuiz;
+  if (!quiz || quiz.finished) return;
+  quiz.finished = true;
+  quiz.timedOut = timedOut;
+  renderRetrievalQuiz();
+}
+
+function renderRetrievalQuiz() {
+  stopLoaderRotation();
+  const m = messages();
+  const t = m.retrieval;
+  const q = t.quiz;
+  const quiz = state.retrievalQuiz;
+  if (!quiz) {
+    renderRetrieval();
+    return;
+  }
+  state.panel = 'quiz';
+  const now = Date.now();
+  const remaining = Math.max(0, quiz.endsAt - now);
+  const clock = formatClock(remaining);
+  if (quiz.finished) {
+    const correct = quiz.results.filter((result) => result.correct).length;
+    const reviewed = quiz.results.length;
+    app.innerHTML = `<div class="results-page retrieval-page">
+      ${panelHeaderMarkup(m)}
+      <main class="results-main container">
+        <section class="retrieval-panel retrieval-quiz-summary">
+          <p class="eyebrow">${escapeHtml(q.eyebrow)}</p>
+          <h1>${escapeHtml(q.summaryTitle)}</h1>
+          ${quiz.timedOut ? `<p class="retrieval-note">${escapeHtml(q.timedOut)}</p>` : ''}
+          <div class="retrieval-chips">
+            <span class="retrieval-chip">${escapeHtml(fmt(q.reviewed, { count: reviewed }))}</span>
+            <span class="retrieval-chip is-due">${escapeHtml(fmt(q.correct, { count: correct }))}</span>
+          </div>
+          <p class="hero-sub">${escapeHtml(q.nextReview)}</p>
+          <button type="button" class="btn btn-primary" data-action="back-to-retrieval">${escapeHtml(q.back)}</button>
+        </section>
+      </main>
+    </div>`;
+    document.title = `${q.summaryTitle} — ${APP_NAME}`;
+    return;
+  }
+  const card = state.retrieval.cards.find((item) => item.id === quiz.cards[quiz.index]);
+  if (!card) {
+    quiz.finished = true;
+    renderRetrievalQuiz();
+    return;
+  }
+  const answerBlock = quiz.revealed
+    ? `<div class="retrieval-answer">
+        ${quiz.userAnswer.trim() ? `<div class="answer-box"><h4>${escapeHtml(q.yourAnswer)}</h4><p class="user-answer">${escapeHtml(quiz.userAnswer)}</p></div>` : ''}
+        <div class="answer-box is-model"><h4>${escapeHtml(q.answerLabel)}</h4><p>${richText(card.answer)}</p></div>
+        <div class="retrieval-rate">
+          <button type="button" class="btn btn-primary" data-action="rate-retrieval-card" data-correct="1">${icon('check', { size: 15 })} ${escapeHtml(q.correct)}</button>
+          <button type="button" class="btn btn-danger" data-action="rate-retrieval-card" data-correct="0">${escapeHtml(q.incorrect)}</button>
+        </div>
+      </div>`
+    : `<textarea id="retrieval-quiz-answer" class="retrieval-input" rows="3" placeholder="${escapeHtml(q.answerPlaceholder)}">${escapeHtml(quiz.userAnswer)}</textarea>
+       <button type="button" class="btn btn-primary" data-action="reveal-retrieval-card">${escapeHtml(q.reveal)}</button>`;
+
+  app.innerHTML = `<div class="results-page retrieval-page">
+    ${panelHeaderMarkup(m)}
+    <main class="results-main container">
+      <section class="retrieval-panel retrieval-quiz">
+        <div class="retrieval-quiz-head">
+          <p class="eyebrow">${escapeHtml(q.eyebrow)}</p>
+          <span class="retrieval-clock" id="retrieval-quiz-clock" role="timer">${escapeHtml(fmt(q.timeLeft, { clock }))}</span>
+        </div>
+        <h1>${escapeHtml(q.title)}</h1>
+        <p class="section-note">${escapeHtml(fmt(q.progress, { current: quiz.index + 1, total: quiz.cards.length }))}</p>
+        <article class="retrieval-quiz-card">
+          <p class="eyebrow">${escapeHtml(q.conceptLabel)}</p>
+          <h2>${escapeHtml(card.concept)}</h2>
+          ${answerBlock}
+        </article>
+        <div class="retrieval-quiz-actions">
+          ${quiz.revealed ? '' : `<button type="button" class="btn btn-ghost" data-action="skip-retrieval-card">${escapeHtml(q.skip)}</button>`}
+          <button type="button" class="btn btn-ghost" data-action="finish-retrieval-quiz">${escapeHtml(q.finish)}</button>
+        </div>
+      </section>
+    </main>
+  </div>`;
+  document.title = `${q.title} — ${APP_NAME}`;
+}
+
+async function rateRetrievalCard(correct) {
+  const quiz = state.retrievalQuiz;
+  if (!quiz || quiz.finished) return;
+  const card = state.retrieval.cards.find((item) => item.id === quiz.cards[quiz.index]);
+  if (card) {
+    const updated = reviewCard(card, correct, Date.now());
+    state.retrieval = {
+      cards: state.retrieval.cards.map((item) => (item.id === updated.id ? updated : item)),
+    };
+    await saveRetrieval();
+    quiz.results.push({ id: updated.id, correct });
+  }
+  quiz.index += 1;
+  quiz.revealed = false;
+  quiz.userAnswer = '';
+  if (quiz.index >= quiz.cards.length) quiz.finished = true;
+  renderRetrievalQuiz();
+}
+
+function renderStatistics() {
+  stopLoaderRotation();
+  hideDefinitionPopover();
+  state.panel = 'stats';
+  const m = messages();
+  const t = m.statistics;
+  const stats = computeStatistics(state.history, state.retrieval);
+  if (!stats.totalSessions) {
+    app.innerHTML = `<div class="results-page retrieval-page">
+      ${panelHeaderMarkup(m)}
+      <main class="results-main container">
+        <section class="retrieval-panel retrieval-quiz-summary">
+          <p class="eyebrow">${escapeHtml(t.eyebrow)}</p>
+          <h1>${escapeHtml(t.title)}</h1>
+          <p class="hero-sub">${escapeHtml(t.noSessions)}</p>
+        </section>
+      </main>
+    </div>`;
+    document.title = `${t.title} — ${APP_NAME}`;
+    return;
+  }
+  const delta = stats.improvement;
+  const signed = delta > 0 ? `+${delta}` : String(delta);
+  const deltaLine = delta > 0
+    ? fmt(t.scoreDeltaPositive, { delta })
+    : delta < 0
+      ? fmt(t.scoreDeltaNegative, { delta: Math.abs(delta) })
+      : t.scoreDeltaZero;
+  const statCard = (label, value, note = '') => `<article class="stat-card">
+      <span class="stat-label">${escapeHtml(label)}</span>
+      <strong class="stat-value">${escapeHtml(String(value))}</strong>
+      ${note ? `<span class="stat-note">${escapeHtml(note)}</span>` : ''}
+    </article>`;
+  const recommendationList = stats.recommendations.length
+    ? `<ul class="stats-list">${stats.recommendations
+        .map(
+          (item) => `<li><span>${escapeHtml(item.text)}</span><small>${escapeHtml(item.subject)} · ${escapeHtml(formatDate(item.completedAt, lang()))}</small></li>`,
+        )
+        .join('')}</ul>`
+    : `<p class="retrieval-empty">${escapeHtml(t.recommendationsEmpty)}</p>`;
+  const strengthList = stats.improvements.strengths.length
+    ? `<ul class="stats-list">${stats.improvements.strengths.map((item) => `<li><span>${escapeHtml(item.text)}</span><small>${escapeHtml(item.subject)}</small></li>`).join('')}</ul>`
+    : `<p class="retrieval-empty">${escapeHtml(t.strengthsEmpty)}</p>`;
+  const gapList = stats.improvements.resolvedGaps.length
+    ? `<ul class="stats-list">${stats.improvements.resolvedGaps.map((item) => `<li><span>${escapeHtml(item.text)}</span><small>${escapeHtml(item.subject)}</small></li>`).join('')}</ul>`
+    : `<p class="retrieval-empty">${escapeHtml(t.gapsEmpty)}</p>`;
+  const timeline = `<ul class="stats-timeline">${stats.recentSessions
+    .map(
+      (session) => `<li>
+        <span class="stats-timeline-subject">${escapeHtml(session.subject)}</span>
+        <span class="stats-timeline-meta">${escapeHtml(fmt(t.dateLabel, { date: formatDate(session.completedAt, lang()), subject: m.grades[session.gradeKey] ?? '' }))}</span>
+        <strong class="stats-timeline-score">${escapeHtml(fmt(t.percentageLabel, { percentage: session.percentage }))}</strong>
+      </li>`,
+    )
+    .join('')}</ul>`;
+  const boxes = stats.cards.boxes
+    .map((count, index) => `<span class="retrieval-chip">${escapeHtml(fmt(t.boxesLabel, { box: index + 1, count }))}</span>`)
+    .join('');
+
+  app.innerHTML = `<div class="results-page retrieval-page statistics-page">
+    ${panelHeaderMarkup(m)}
+    <main class="results-main container">
+      <section class="results-hero retrieval-hero">
+        <div class="results-copy">
+          <p class="eyebrow">${escapeHtml(t.eyebrow)}</p>
+          <h1>${escapeHtml(t.title)}</h1>
+          <p class="hero-sub">${escapeHtml(t.lead)}</p>
+          <p class="overall-feedback">${escapeHtml(deltaLine)}</p>
+        </div>
+      </section>
+
+      <section class="stat-grid" aria-label="${escapeHtml(t.title)}">
+        ${statCard(t.totalSessions, stats.totalSessions)}
+        ${statCard(t.averageScore, `${stats.averagePercentage}%`)}
+        ${statCard(t.latestScore, `${stats.latestPercentage}%`)}
+        ${statCard(t.bestScore, `${stats.bestPercentage}%`)}
+        ${statCard(t.improvement, `${signed}%`, delta === 0 ? t.improvementFlat : fmt(t.improvementValue, { value: signed }))}
+        ${statCard(t.encodingRate, `${stats.encodingRate}%`, fmt(t.encodingRateHint, { answered: stats.totals.answered, questions: stats.totals.questions }))}
+      </section>
+
+      <section class="insight-grid">
+        <article class="insight-card">
+          <h3>${escapeHtml(t.totalsLabel)}</h3>
+          <ul>
+            <li>${escapeHtml(t.keywords)}: ${stats.totals.keywords}</li>
+            <li>${escapeHtml(t.questions)}: ${stats.totals.questions}</li>
+            <li>${escapeHtml(t.answered)}: ${stats.totals.answered}</li>
+            <li>${escapeHtml(t.chunks)}: ${stats.totals.chunks}</li>
+          </ul>
+        </article>
+        <article class="insight-card">
+          <h3>${escapeHtml(t.cardsTitle)}</h3>
+          <p class="section-note">${escapeHtml(fmt(t.cardsSummary, { due: stats.cards.due, mastered: stats.cards.mastered, total: stats.cards.total }))}</p>
+          <div class="retrieval-chips">${boxes}</div>
+        </article>
+        <article class="insight-card">
+          <h3>${escapeHtml(t.timelineTitle)}</h3>
+          ${timeline}
+        </article>
+      </section>
+
+      <section class="review-section">
+        <div class="section-heading"><h2>${escapeHtml(t.recommendationsTitle)}</h2></div>
+        ${recommendationList}
+      </section>
+
+      <section class="review-section">
+        <div class="section-heading"><h2>${escapeHtml(t.notableTitle)}</h2></div>
+        <div class="insight-grid">
+          <article class="insight-card strengths">
+            <h3>${escapeHtml(t.strengthsTitle)}</h3>
+            ${strengthList}
+          </article>
+          <article class="insight-card gaps">
+            <h3>${escapeHtml(t.gapsTitle)}</h3>
+            ${gapList}
+          </article>
+        </div>
+      </section>
+    </main>
+  </div>`;
+  document.title = `${t.title} — ${APP_NAME}`;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -2414,6 +2917,9 @@ function fillSettingsForm() {
   setValue('setting-test-minutes', String(settings.testMinutes));
   setValue('setting-short-count', String(settings.shortCount));
   setValue('setting-long-count', String(settings.longCount));
+  setValue('setting-flashcard-format', settings.flashcardFormat);
+  const retrievalToggle = byId('setting-retrieval-enabled');
+  if (retrievalToggle) retrievalToggle.checked = Boolean(settings.retrievalEnabled);
   const keyInput = byId('setting-api-key');
   if (keyInput) keyInput.type = 'password';
   const toggle = byId('toggle-key-btn');
@@ -2454,6 +2960,8 @@ function rerenderSettingsForLanguage(selectedRaw) {
     testMinutes: fieldValue('setting-test-minutes'),
     shortCount: fieldValue('setting-short-count'),
     longCount: fieldValue('setting-long-count'),
+    retrievalEnabled: Boolean(byId('setting-retrieval-enabled')?.checked),
+    flashcardFormat: fieldValue('setting-flashcard-format'),
   };
   const revealKey = byId('setting-api-key')?.type === 'text';
   const hasNotice = Boolean(byId('settings-notice'));
@@ -2503,6 +3011,8 @@ async function saveSettingsFromForm() {
     testMinutes: fieldValue('setting-test-minutes'),
     shortCount: fieldValue('setting-short-count'),
     longCount: fieldValue('setting-long-count'),
+    retrievalEnabled: Boolean(byId('setting-retrieval-enabled')?.checked),
+    flashcardFormat: fieldValue('setting-flashcard-format'),
   };
   const result = validateSettingsInput(input, input.language);
   if (!result.valid) {
@@ -2527,6 +3037,14 @@ async function saveSettingsFromForm() {
   state.pendingStart = false;
   if (settingsDialog.open) settingsDialog.close('saved');
   showToast(messages().toasts.settingsSaved);
+
+  if (state.panel && !state.settings.retrievalEnabled) {
+    state.panel = null;
+    state.retrievalQuiz = null;
+    if (state.session && state.session.stage !== STAGES.setup) rerenderActiveStage();
+    else renderSetup();
+    return;
+  }
 
   if (!state.session) {
     state.setupError = null;
@@ -2731,6 +3249,13 @@ async function handleStartRequest(request) {
 function applyExternalSettings(raw) {
   state.settings = sanitizeSettings(raw);
   applyDocumentLanguage();
+  if (state.panel && !state.settings.retrievalEnabled) {
+    state.panel = null;
+    state.retrievalQuiz = null;
+    if (state.session && state.session.stage !== STAGES.setup) rerenderActiveStage();
+    else renderSetup();
+    return;
+  }
   if (settingsDialog.open) return;
   if (state.starting) return;
   if (!state.session) {
@@ -2794,6 +3319,7 @@ async function resumeSession() {
     return;
   }
   if (session.stage === STAGES.results) {
+    await archiveCompletedSession(session);
     await syncAlarms();
     renderResults();
     return;
@@ -3167,6 +3693,56 @@ function handleActionClick(event) {
         renderSetup();
       }
       break;
+    case 'open-retrieval':
+      if (state.settings.retrievalEnabled) renderRetrieval();
+      break;
+    case 'open-stats':
+      if (state.settings.retrievalEnabled) renderStatistics();
+      break;
+    case 'back-workspace':
+      backFromPanel();
+      break;
+    case 'back-to-retrieval':
+      state.retrievalQuiz = null;
+      renderRetrieval();
+      break;
+    case 'add-gap-cards':
+      addGapCards();
+      break;
+    case 'clear-retrieval-cards':
+      clearRetrievalCards();
+      break;
+    case 'export-anki':
+      exportAnkiCards();
+      break;
+    case 'start-retrieval-quiz':
+      startRetrievalQuiz(false);
+      break;
+    case 'start-retrieval-practice':
+      startRetrievalQuiz(true);
+      break;
+    case 'reveal-retrieval-card':
+      if (state.retrievalQuiz && !state.retrievalQuiz.finished) {
+        state.retrievalQuiz.userAnswer = byId('retrieval-quiz-answer')?.value ?? state.retrievalQuiz.userAnswer;
+        state.retrievalQuiz.revealed = true;
+        renderRetrievalQuiz();
+      }
+      break;
+    case 'skip-retrieval-card':
+      if (state.retrievalQuiz && !state.retrievalQuiz.finished) {
+        state.retrievalQuiz.index += 1;
+        state.retrievalQuiz.revealed = false;
+        state.retrievalQuiz.userAnswer = '';
+        if (state.retrievalQuiz.index >= state.retrievalQuiz.cards.length) state.retrievalQuiz.finished = true;
+        renderRetrievalQuiz();
+      }
+      break;
+    case 'rate-retrieval-card':
+      rateRetrievalCard(target.dataset.correct === '1');
+      break;
+    case 'finish-retrieval-quiz':
+      finishRetrievalQuiz(false);
+      break;
     default:
       break;
   }
@@ -3201,6 +3777,11 @@ function handleSubmit(event) {
   if (form.id === 'settings-form') {
     event.preventDefault();
     saveSettingsFromForm();
+    return;
+  }
+  if (form.id === 'flashcard-format-form') {
+    event.preventDefault();
+    saveFlashcardFormat(form);
     return;
   }
   if (form.dataset.form === 'add-question') {
@@ -3240,6 +3821,11 @@ function handleChange(event) {
 function handleInput(event) {
   const target = event.target;
   if (!(target instanceof HTMLElement)) return;
+
+  if (target.id === 'retrieval-quiz-answer') {
+    if (state.retrievalQuiz) state.retrievalQuiz.userAnswer = target.value;
+    return;
+  }
 
   if (target.id === 'subject') {
     state.draftSubject = target.value;
@@ -3537,13 +4123,17 @@ function bindStaticEvents() {
 
 async function init() {
   bindStaticEvents();
-  const [rawSettings, rawSession, rawDraft, rawRequest, rawSaved] = await Promise.all([
+  const [rawSettings, rawSession, rawDraft, rawRequest, rawSaved, rawHistory, rawRetrieval] = await Promise.all([
     loadValue(STORAGE_KEYS.settings, null),
     loadValue(STORAGE_KEYS.session, null),
     loadValue(STORAGE_KEYS.draftSubject, ''),
     loadValue(STORAGE_KEYS.startRequest, null),
     loadValue(STORAGE_KEYS.savedSessions, []),
+    loadValue(STORAGE_KEYS.history, []),
+    loadValue(STORAGE_KEYS.retrieval, null),
   ]);
+  state.history = sanitizeHistory(rawHistory);
+  state.retrieval = sanitizeRetrieval(rawRetrieval ?? createEmptyRetrieval());
   state.settings = sanitizeSettings(rawSettings);
   applyDocumentLanguage();
   state.draftSubject = typeof rawDraft === 'string' ? rawDraft : '';

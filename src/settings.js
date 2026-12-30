@@ -1,4 +1,4 @@
-import { DEFAULT_SETTINGS, LANGUAGES, REASONING_EFFORTS, SETTING_LIMITS } from './constants.js';
+import { DEFAULT_SETTINGS, FLASHCARD_FORMAT_MAX_LENGTH, LANGUAGES, REASONING_EFFORTS, SETTING_LIMITS } from './constants.js';
 import { fmt, getMessages, normalizeLanguage } from './i18n.js';
 import { clamp, normalizeWhitespace } from './utils.js';
 
@@ -20,6 +20,9 @@ export function sanitizeSettings(raw) {
     const value = Number.isFinite(parsed) ? Math.round(parsed) : DEFAULT_SETTINGS[key];
     return clamp(value, limits.min, limits.max);
   };
+  const retrievalEnabled = source.retrievalEnabled === undefined ? DEFAULT_SETTINGS.retrievalEnabled : source.retrievalEnabled !== false && source.retrievalEnabled !== 'false';
+  const rawFormat = normalizeWhitespace(source.flashcardFormat).slice(0, FLASHCARD_FORMAT_MAX_LENGTH);
+  const flashcardFormat = rawFormat.includes('{concept}') && rawFormat.includes('{answer}') ? rawFormat : DEFAULT_SETTINGS.flashcardFormat;
   return {
     apiKey,
     model,
@@ -30,6 +33,8 @@ export function sanitizeSettings(raw) {
     testMinutes: numeric('testMinutes'),
     shortCount: numeric('shortCount'),
     longCount: numeric('longCount'),
+    retrievalEnabled,
+    flashcardFormat,
   };
 }
 
@@ -74,11 +79,23 @@ export function validateSettingsInput(input, fallbackLanguage = 'en') {
     errors.push(messages.errors.validation.keyTooLong);
   }
 
+  const retrievalEnabled = input.retrievalEnabled === undefined
+    ? DEFAULT_SETTINGS.retrievalEnabled
+    : input.retrievalEnabled === true || input.retrievalEnabled === 'true' || input.retrievalEnabled === 'on';
+  const flashcardFormat = input.flashcardFormat === undefined ? DEFAULT_SETTINGS.flashcardFormat : normalizeWhitespace(input.flashcardFormat);
+  if (!flashcardFormat.includes('{concept}') || !flashcardFormat.includes('{answer}')) {
+    errors.push(messages.errors.validation.flashcardFormatPlaceholders);
+  } else if (flashcardFormat.length > FLASHCARD_FORMAT_MAX_LENGTH) {
+    errors.push(messages.errors.validation.flashcardFormatTooLong);
+  }
+
   const settings = {
     apiKey,
     model: model || DEFAULT_SETTINGS.model,
     reasoningEffort: REASONING_EFFORTS.includes(reasoningEffort) ? reasoningEffort : DEFAULT_SETTINGS.reasoningEffort,
     language,
+    retrievalEnabled,
+    flashcardFormat: flashcardFormat || DEFAULT_SETTINGS.flashcardFormat,
   };
 
   for (const [key, limits] of Object.entries(SETTING_LIMITS)) {

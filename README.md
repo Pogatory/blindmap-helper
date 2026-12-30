@@ -4,6 +4,15 @@
 
 Built around Justin Sung's **Traffic Light System (TLS)** and inspired by the timed, high-intensity training format in Ahmni's [High Intensity Mindmap Training](https://www.youtube.com/watch?v=Mgk0I6o5UG0). OpenRouter supplies the AI; **you bring your own API key**, and all session data stays in your browser.
 
+**New in v1.3**
+
+- **Retrieval sessions from completed blindmaps:** every graded session is archived locally. Gaps and missed question points build a flashcard deck scheduled with **Leitner spaced repetition** (5 boxes: 0, 1, 2, 4, and 7 days).
+- **Short 5-minute gap quizzes:** run a timed reuse quiz on due cards, write your answer, reveal the expected answer, and rate yourself — known cards move up a box, missed cards return to box 1.
+- **AI-assisted flashcards + Anki export:** import gap flashcards with AI (falls back to local question/answer cards if AI is unavailable) and export them as `concept;answer` text. The export template is editable with `{concept}` and `{answer}` placeholders.
+- **Statistics overview:** completed-session count, average/latest/best score, improvement since the first session, encoding totals (keywords, questions, green notes, chunks), Leitner card status, recommendations given through sessions, and notable strengths/gaps that improved.
+- **Toggleable + localized:** disable the whole retrieval/statistics feature in Settings; all new UI, prompts, validation, and Anki defaults are translated in English and French.
+- **Session history:** completed sessions keep a compact local history (up to 50) used for gap cards, recommendations, and trends.
+
 **New in v1.2**
 
 - **Nested, draggable chunks:** every chunk has a drag grip. Drag one chunk into another to nest it (or drag it back out / use the move menu). Cycles and self-nesting are rejected; dissolving a parent lifts its children instead of losing them.
@@ -278,6 +287,8 @@ Your key is stored in `chrome.storage.local` inside your Chrome profile and is s
 | Short-answer questions | `5` | 3–8 | 2 marks each. Applies the next time a test is built. |
 | Long-answer questions | `2` | 1–4 | 5 marks each. Applies the next time a test is built. |
 | Spend panel | live | read-only | Current key spend, daily/weekly/monthly spend, key limit / remaining, last update time; **Refresh** re-queries OpenRouter. |
+| Retrieval sessions | `On` | On / Off | Adds the Retrieval (gap flashcards, Leitner quiz, Anki export) and Statistics entry points. When off, these sections are hidden. |
+| Flashcard export format | `{concept};{answer}` | Any template containing `{concept}` and `{answer}` | Used for Anki `.txt` export and editable on the Retrieval page or in Settings. |
 
 Settings are saved in `chrome.storage.local` under `blindmap.settings.v1`. Changing settings during an active session never alters the running countdown; question counts and test time are read fresh when the test is generated. Saving settings from the popup while a workspace tab is open updates that workspace's language and AI settings live (the timer keeps running).
 
@@ -332,6 +343,7 @@ The screenshots use realistic mock data from `scripts/capture-screenshots.mjs`; 
 │   ├── settings.js            # Settings sanitising, legacy migration, localized form validation
 │   ├── storage.js             # chrome.storage.local wrapper
 │   ├── report.js              # Localized Markdown report builder
+│   ├── retrieval.js           # Session history archive, gap cards, Leitner scheduling, Anki export, statistics
 │   ├── constants.js           # Defaults, limits, stages, storage keys
 │   ├── utils.js               # Shuffle, escaping, rich text, formatting, debounce
 │   └── icons.js               # Inline SVG icons and logo mark
@@ -378,6 +390,7 @@ All calls go to `https://openrouter.ai/api/v1/chat/completions` from the extensi
 | **Keywords** | 0.8 | `{"keywords": [exactly N unique strings]}` | Output language directive (`Write every keyword in French/English`); validate count/uniqueness; retry once with a repair note; then shuffle client-side. |
 | **Test** | 0.5 | `{"shortAnswer": [S questions], "longAnswer": [L questions]}` with `prompt`, `keyPoints`, `modelAnswer` | Output language directive; validate exact counts and required fields; retry once; assign stable IDs `s1…`, `l1…` and fixed marks (2 / 5). |
 | **Grading** | 0.15 | `{"questions": [per-question marks/feedback/missing], "overallFeedback", "strengths", "gaps", "nextSteps", "tlsAdvice"}` | Output language directive; verify every question ID is graded with a numeric score; retry once; clamp to 0…max, round to half marks, derive verdicts, compute totals and percentage locally; localize optional-field fallbacks. |
+| **Gap flashcards** | 0.2 | `{"cards": [{"concept", "answer"}]}` | Sent from completed-session gaps; output language directive; deduplicates concepts; retry once; falls back to locally derived question/answer cards when unavailable. |
 
 The test prompt includes the full keyword list, chunk names with their members, and each keyword's questions tagged `[red]` or `[green]`. The grading prompt receives the mark scheme, key points, model answers, and the student's answers (blank answers are marked explicitly). Long inputs are truncated safely for the prompt while the stored session keeps the full text. JSON keys and verdict labels stay in English in prompts; all human-readable content is requested in the selected language.
 
@@ -492,6 +505,7 @@ node scripts/capture-screenshots.mjs   # regenerate docs/screenshots
 - **Bring your own key and pay OpenRouter directly.** The project has no server and cannot provide keys or subsidise usage.
 - **AI output is fallible.** Questions, model answers, and marks can be wrong or harsh; the review screen shows model answers and key-point-based feedback so you can judge them. Malformed JSON is retried once and then surfaced as a localized error.
 - **Fixed assessment format.** Short answers are always 2 marks and long answers 5 marks; there are no multiple-choice, cloze, or diagram questions yet.
+- **Retrieval history is local only.** Completed-session history, gap cards, and Leitner boxes live in `chrome.storage.local` (not synced across browsers), and the embedded quiz timer is 5 minutes with self-rating rather than AI grading. Anki export is a `.txt` file with your template, not an `.apkg` package.
 - **Chromium-based, with an Opera sidebar build.** Built for Manifest V3 with Chrome 116+ APIs (`chrome.runtime.getContexts`, `dialog`, `field-sizing` as progressive enhancement). The same manifest includes Opera's `sidebar_action`; Chrome ignores that extra key with a harmless notice. Firefox and Safari are not packaged yet.
 - **No canvas connector lines.** Chunks are represented as columns/nested sections of compact keyword cards; visual mindmap links are a future feature.
 - **Definitions are AI-generated on demand.** They are cached per keyword and language in the current session; clearing the session or switching language re-fetches them. An offline/no-key fallback is not included.
@@ -512,10 +526,14 @@ These fit naturally on top of the v1.1 architecture:
 
 ### Retrieval and memory
 - **Blind-map-from-memory mode.** After the sprint, hide the keyword list and notes, show an empty board, and have the learner rebuild their chunks from memory before comparing with their saved map.
-- **Spaced revision queue.** Schedule short re-tests at 1, 3, and 7 days with notifications — the natural next step after the initial high-intensity session.
+- **Spaced revision notifications.** The Leitner queue and 5-minute quiz are in v1.3; next steps are browser alarm notifications for due cards, configurable box intervals, and per-deck scheduling.
 - **Adaptive re-test.** Generate a follow-up test focused on question IDs/keywords missed, or on chunks that stayed mostly red.
 - **Interleaving sessions.** Mix keywords or tests from two related subjects to train discrimination.
 - **Session history and trends.** Keep past sessions with scores, answered rate, chunks, and spend; show progress over time and weak keywords.
+
+- **Anki APKG export and import.** Export a ready-to-import `.apkg` with deck metadata, and import existing Anki cards into the Leitner deck.
+- **Editable card management.** Edit/delete individual gap cards, mark cards suspended/leech, and merge duplicate concepts.
+- **Retrieval analytics.** Per-subject mastery, forgetting curves, quiz accuracy over time, and weakest-keyword drilldowns.
 
 ### AI coach and prompts
 - **Socratic hint mode.** A "nudge me" button that asks a guiding question instead of giving an answer while you work a red question.
